@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { loadConfig } from '#core/config.ts';
 import { log } from '#core/log.ts';
 import { predictGBM, type GBMForest } from './gbm.ts';
+import { romeHourLocale } from '#core/time.ts';
 
 export const RESIDUAL_MODEL_VERSION = 'heuristic-v1+residual-v1';
 
@@ -92,20 +93,41 @@ export const FEATURE_NAMES = [
 
 const cap = (v: number, lim: number): number => Math.max(-lim, Math.min(lim, v));
 
+/** Column of FEATURE_NAMES that featureRow fills from routeEncSec. The
+ *  trainer builds rows before the per-line encoding is known and patches
+ *  this column afterwards with routeEncFeature (same expression). */
+export const ROUTE_ENC_COL = FEATURE_NAMES.indexOf('routeEnc');
+/** Columns that depend on ourP50 / independentP50 (the stop-state model
+ *  re-derives them from a row; see ourDelayFeature / independentDelayFeature). */
+export const OUR_DELAY_COL = FEATURE_NAMES.indexOf('ourDelay');
+export const INDEPENDENT_DELAY_COL = FEATURE_NAMES.indexOf('independentDelay');
+
+export function routeEncFeature(routeEncSec: number | null | undefined): number {
+  return cap(routeEncSec ?? 0, 600) / 300;
+}
+
+export function ourDelayFeature(ourP50: number, schedArrEpoch: number | null): number {
+  const ourDelay = schedArrEpoch != null ? cap((ourP50 - schedArrEpoch) / 1000, 1800) : 0;
+  return ourDelay / 600;
+}
+
+export function independentDelayFeature(independentP50: number | null, schedArrEpoch: number | null): number {
+  const indepDelay = independentP50 != null && schedArrEpoch != null ? cap((independentP50 - schedArrEpoch) / 1000, 1800) : 0;
+  return indepDelay / 600;
+}
+
 export function featureRow(x: FeatureInput): number[] {
   const horizonSec = x.schedArrEpoch != null ? Math.max(0, (x.schedArrEpoch - x.generatedAt) / 1000) : 1800;
   const opDelay = x.operatorEtaEpoch != null && x.schedArrEpoch != null ? cap((x.operatorEtaEpoch - x.schedArrEpoch) / 1000, 1800) : 0;
-  const ourDelay = x.schedArrEpoch != null ? cap((x.ourP50 - x.schedArrEpoch) / 1000, 1800) : 0;
-  const indepDelay = x.independentP50 != null && x.schedArrEpoch != null ? cap((x.independentP50 - x.schedArrEpoch) / 1000, 1800) : 0;
-  const hourRome = new Date(x.generatedAt).toLocaleString('en-GB', { timeZone: 'Europe/Rome', hour: 'numeric', hour12: false });
+  const hourRome = romeHourLocale(new Date(x.generatedAt));
   const hour = Number(hourRome) || 12;
   const peak = (hour >= 7 && hour < 9) || (hour >= 16 && hour < 19) ? 1 : 0;
   return [
     1,
     Math.log1p(horizonSec) / 8,
     opDelay / 600,
-    ourDelay / 600,
-    indepDelay / 600,
+    ourDelayFeature(x.ourP50, x.schedArrEpoch),
+    independentDelayFeature(x.independentP50, x.schedArrEpoch),
     x.operatorWeight,
     x.statsCoverage,
     Math.log1p(x.remainingSegments) / 3,
@@ -128,7 +150,7 @@ export function featureRow(x: FeatureInput): number[] {
     x.holiday ?? 0,
     cap(x.upstreamStopMaxDelaySec ?? 0, 1800) / 600,
     Math.min(x.upstreamStopDelayedCount ?? 0, 10) / 5,
-    cap(x.routeEncSec ?? 0, 600) / 300,
+    routeEncFeature(x.routeEncSec),
     cap(x.etaAccelSec ?? 0, 1200) / 600,
     cap(x.delaySourceSpreadSec ?? 0, 1800) / 600,
   ];

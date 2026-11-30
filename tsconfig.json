@@ -20,5 +20,5 @@
       "#collector/*": ["packages/collector/src/*"]
     }
   },
-  "include": ["packages/*/src/**/*.ts", "apps/**/*.ts"]
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "apps/**/*.ts"]
 }

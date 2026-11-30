@@ -34,7 +34,8 @@
     "retain": "tsx packages/storage/src/retention.ts",
     "ch:backfill": "tsx packages/storage/src/backfill-ch.ts",
     "export:parquet": "tsx packages/storage/src/export-parquet.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test packages/*/test/*.test.ts"
   },
   "dependencies": {
     "@clickhouse/client": "^1.23.1",

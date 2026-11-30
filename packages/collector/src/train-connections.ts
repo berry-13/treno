@@ -10,6 +10,7 @@ import { loadConfig } from '#core/config.ts';
 import { log } from '#core/log.ts';
 import { openTrenoDb } from '#gtfs/setup.ts';
 import { fitGBM, predictGBM, type GBMForest } from './gbm.ts';
+import { romeHourLocale } from '#core/time.ts';
 
 export interface ConnectionsModel {
   trainedAt: number;
@@ -75,7 +76,7 @@ function main() {
   pairs.sort((x, y) => x.b_sched - y.b_sched);
   const cut = Math.floor(pairs.length * 0.8);
   const row = (p: (typeof pairs)[number]) => {
-    const hour = Number(new Date(p.b_sched).toLocaleString('en-GB', { timeZone: 'Europe/Rome', hour: 'numeric', hour12: false })) || 12;
+    const hour = Number(romeHourLocale(new Date(p.b_sched))) || 12;
     return connectionRow((p.b_sched - p.a_sched) / 1000, p.a_delay, p.b_delay, hour);
   };
   const lab = (p: (typeof pairs)[number]): number => (p.a_arr <= p.b_dep - 120_000 ? 1 : 0);

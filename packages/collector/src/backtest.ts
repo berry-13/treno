@@ -7,6 +7,10 @@
  * replay (the honest-claims gate) and a point-in-time threshold sweep of the
  * parameterized corridor generator (RiskNoticeConfig in heuristic.ts), so
  * conservative thresholds can be picked from real data instead of guesses.
+ *
+ * Memory: every pass streams its rows (StatementSync.iterate) and keeps only
+ * running aggregates — the §51 replays read every scored prediction ever
+ * recorded (5M+ rows on the live DB), so nothing here may scale with history.
  */
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,7 +19,7 @@ import { log } from '#core/log.ts';
 import { openTrenoDb } from '#gtfs/setup.ts';
 import type { Db } from '#core/db.ts';
 import { featureRow, applyResidual, type FeatureInput, type ResidualModel } from './model.ts';
-import { extract } from './train.ts';
+import { forEachTrainRow, trainSince } from './train.ts';
 import {
   DEFAULT_RISK_NOTICE_CONFIG, PERSISTENCE_MAX_GAP_MS,
   aggregateRiskNoticeEvidence, effectiveEvidenceWindowMin, riskNoticeFires, riskNoticeScope,
@@ -42,37 +46,16 @@ function main() {
     log.error('backtest: no model files');
     process.exit(1);
   }
-  const rows = extract(); // scored heuristic-v1 rows (train.ts owns the mapping)
-  log.info('backtest: rows', { n: rows.length, models: models.map((m) => m.name) });
+  const { rows: nRows, buckets } = replayModels(models);
+  log.info('backtest: rows', { n: nRows, models: models.map((m) => m.name) });
 
-  // one bucket per horizon edge: heuristic | operator | each model
-  const buckets = EDGES.map(() => ({ heur: [] as number[], op: [] as number[], mods: models.map(() => [] as number[]) }));
-  const horizonOf = (r: (typeof rows)[number]) =>
-    r.features.schedArrEpoch != null ? Math.max(0, (r.features.schedArrEpoch - r.generatedAt) / 1000) : 3600;
-  const bucketIdx = (h: number) => {
-    const i = EDGES.findIndex((e) => h <= e);
-    return i < 0 ? EDGES.length - 1 : i;
-  };
-
-  for (const r of rows) {
-    const actualSec = r.features.ourP50 + r.label * 1000;
-    const b = bucketIdx(horizonOf(r));
-    const cell = buckets[b]!;
-    cell.heur.push(Math.abs(r.label));
-    if (r.operatorErrorSec != null) cell.op.push(Math.abs(r.operatorErrorSec));
-    for (let m = 0; m < models.length; m++) {
-      const p = applyResidual(models[m]!.model, r.features, r.features.ourP10, r.features.ourP50, r.features.ourP90);
-      cell.mods[m]!.push(Math.abs((actualSec - p.p50) / 1000));
-    }
-  }
-
-  const fmt = (xs: number[]) => (xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) + 's (n=' + xs.length + ')' : '—');
+  const fmt = (xs: MeanAcc) => (xs.n ? Math.round(xs.sum / xs.n) + 's (n=' + xs.n + ')' : '—');
   const names = ['≤1m', '≤2m', '≤5m', '≤10m', '≤30m', '≤60m'];
   const lines = [
     '# treno backtest — offline replay of scored predictions',
     '',
     '- generated: ' + new Date().toISOString(),
-    '- rows: ' + rows.length + ' · models: ' + models.map((m) => m.name).join(', '),
+    '- rows: ' + nRows + ' · models: ' + models.map((m) => m.name).join(', '),
     '',
     '| bucket | heuristic | operator | ' + models.map((m) => m.name).join(' | ') + ' |',
     '|---|---|---|' + models.map(() => '---').join('|') + '|',
@@ -128,6 +111,43 @@ function main() {
   log.info('backtest: report written', { file: 'data/reports/backtest-' + day + '.md' });
 }
 
+/** Running mean: sum accumulated in row order, so Math.round(sum / n) is
+ *  bit-identical to reducing the full list. */
+export interface MeanAcc { sum: number; n: number }
+export interface ReplayBucket { heur: MeanAcc; op: MeanAcc; mods: MeanAcc[] }
+
+/** Absolute-error means per horizon bucket (heuristic | operator | each
+ *  model) over the trainer's scored window, streamed row by row. */
+export function replayModels(models: Array<{ model: ResidualModel }>, opts: { db?: Db; now?: number } = {}): { rows: number; buckets: ReplayBucket[] } {
+  const db = opts.db ?? openTrenoDb(loadConfig());
+  const acc = (): MeanAcc => ({ sum: 0, n: 0 });
+  const buckets: ReplayBucket[] = EDGES.map(() => ({ heur: acc(), op: acc(), mods: models.map(acc) }));
+  const bucketIdx = (h: number) => {
+    const i = EDGES.findIndex((e) => h <= e);
+    return i < 0 ? EDGES.length - 1 : i;
+  };
+  const add = (a: MeanAcc, v: number) => { a.sum += v; a.n++; };
+  let rows = 0;
+  try {
+    // scored heuristic-v1 rows (train.ts owns the mapping)
+    forEachTrainRow(db, trainSince(opts.now), (r) => {
+      rows++;
+      const horizon = r.features.schedArrEpoch != null ? Math.max(0, (r.features.schedArrEpoch - r.generatedAt) / 1000) : 3600;
+      const actualSec = r.features.ourP50 + r.label * 1000;
+      const cell = buckets[bucketIdx(horizon)]!;
+      add(cell.heur, Math.abs(r.label));
+      if (r.operatorErrorSec != null) add(cell.op, Math.abs(r.operatorErrorSec));
+      for (let m = 0; m < models.length; m++) {
+        const p = applyResidual(models[m]!.model, r.features, r.features.ourP10, r.features.ourP50, r.features.ourP90);
+        add(cell.mods[m]!, Math.abs((actualSec - p.p50) / 1000));
+      }
+    });
+  } finally {
+    if (!opts.db) db.close();
+  }
+  return { rows, buckets };
+}
+
 interface ReplayRow {
   features: { upstreamStopDelayedCount?: number | null };
   ourP50: number;
@@ -136,32 +156,36 @@ interface ReplayRow {
 }
 
 /** Notice rule replayed on scored rows. Mirrors the API's riskNotice trigger. */
-export function replayRiskNotices(): { rowsWithUpstream: number; fired: number; corroborated: number; actuallyLate: number; caught: number } {
-  const db = openTrenoDb(loadConfig());
-  const rows = db.prepare(
-    `SELECT p.our_p50, p.sched_arr_epoch, p.features_json, o.our_error_sec
-     FROM predictions p JOIN prediction_outcomes o ON o.prediction_id = p.id
-     WHERE p.features_json IS NOT NULL AND p.our_p50 IS NOT NULL AND o.our_error_sec IS NOT NULL
-       AND p.sched_arr_epoch IS NOT NULL`,
-  ).all() as Array<{ our_p50: number; sched_arr_epoch: number; features_json: string; our_error_sec: number }>;
-  db.close();
+export function replayRiskNotices(opts: { db?: Db } = {}): { rowsWithUpstream: number; fired: number; corroborated: number; actuallyLate: number; caught: number } {
+  const db = opts.db ?? openTrenoDb(loadConfig());
   let rowsWithUpstream = 0, fired = 0, corroborated = 0, actuallyLate = 0, caught = 0;
-  for (const r of rows) {
-    let f: { upstreamStopDelayedCount?: number | null };
-    try { f = JSON.parse(r.features_json) as { upstreamStopDelayedCount?: number | null }; } catch { continue; }
-    if (f.upstreamStopDelayedCount == null) continue;
-    rowsWithUpstream++;
-    const actualDelaySec = Math.round((r.our_p50 + r.our_error_sec * 1000 - r.sched_arr_epoch) / 1000);
-    const ourDelaySec = Math.round((r.our_p50 - r.sched_arr_epoch) / 1000);
-    const wouldFire = f.upstreamStopDelayedCount >= 2 && ourDelaySec >= 60;
-    if (actualDelaySec >= 120) {
-      actuallyLate++;
-      if (wouldFire) caught++;
+  try {
+    // streamed: this reads every scored prediction ever recorded
+    const rows = db.prepare(
+      `SELECT p.our_p50, p.sched_arr_epoch, p.features_json, o.our_error_sec
+       FROM predictions p JOIN prediction_outcomes o ON o.prediction_id = p.id
+       WHERE p.features_json IS NOT NULL AND p.our_p50 IS NOT NULL AND o.our_error_sec IS NOT NULL
+         AND p.sched_arr_epoch IS NOT NULL`,
+    ).iterate() as Iterable<{ our_p50: number; sched_arr_epoch: number; features_json: string; our_error_sec: number }>;
+    for (const r of rows) {
+      let f: { upstreamStopDelayedCount?: number | null };
+      try { f = JSON.parse(r.features_json) as { upstreamStopDelayedCount?: number | null }; } catch { continue; }
+      if (f.upstreamStopDelayedCount == null) continue;
+      rowsWithUpstream++;
+      const actualDelaySec = Math.round((r.our_p50 + r.our_error_sec * 1000 - r.sched_arr_epoch) / 1000);
+      const ourDelaySec = Math.round((r.our_p50 - r.sched_arr_epoch) / 1000);
+      const wouldFire = f.upstreamStopDelayedCount >= 2 && ourDelaySec >= 60;
+      if (actualDelaySec >= 120) {
+        actuallyLate++;
+        if (wouldFire) caught++;
+      }
+      if (wouldFire) {
+        fired++;
+        if (actualDelaySec >= 60) corroborated++;
+      }
     }
-    if (wouldFire) {
-      fired++;
-      if (actualDelaySec >= 60) corroborated++;
-    }
+  } finally {
+    if (!opts.db) db.close();
   }
   return { rowsWithUpstream, fired, corroborated, actuallyLate, caught };
 }
@@ -188,7 +212,8 @@ export interface SweepRowCtx {
   /** traversals on the scope segments, entered_at within MAX window and at
    *  or before asOf (point-in-time: nothing after the prediction instant) */
   traversals: RiskEvidenceTraversal[];
-  /** sched_dep epochs of cancelled trains at the next stop, ≤ asOf */
+  /** sched_dep epochs of cancelled trains at the next stop, within
+   *  MAX_EVIDENCE_WINDOW_MIN before asOf (point-in-time, like traversals) */
   cancelledDeps: number[];
   /** previous prediction of the same run within the persistence gap */
   prev: SweepRowCtx | null;
@@ -213,16 +238,35 @@ function chunk<T>(xs: T[], n: number): T[][] {
   return out;
 }
 
+/** Rows per sweep batch: whole runs are kept together (the persistence
+ *  candidate links consecutive rows of one run), so a batch may overshoot
+ *  by one run. Bounds the sweep's memory independent of history length. */
+const SWEEP_BATCH_ROWS = 20_000;
+
+export interface SweepScan {
+  /** rows evaluated (handed to onBatch) */
+  rows: number;
+  featuredRowsOnly: boolean;
+  skippedNoStops: number;
+  totalScored: number;
+}
+
+interface SweepRawRow { run_id: number; generated_at: number; our_p50: number; sched_arr_epoch: number; our_error_sec: number }
+
 /**
- * Build the point-in-time evaluation set: every scored prediction row (or,
+ * Stream the point-in-time evaluation set: every scored prediction row (or,
  * when §51 features exist, exactly the featured rows the single-config
  * replay uses — so both replays are directly comparable), with corridor
  * evidence reconstructed from segment_observation / train_stop_events as of
  * each row's generated_at. Stop events hold final actuals by backtest time;
  * "not yet served at t" is rebuilt by comparing final actuals to t, which
  * matches what the live rule saw as long as actuals are recorded once.
+ *
+ * Rows arrive in batches of whole runs (ORDER BY run_id, generated_at) and
+ * are dropped after `onBatch` returns, so memory stays flat as the
+ * predictions table grows; callers aggregate per batch.
  */
-function loadSweepRows(db: Db): { rows: SweepRowCtx[]; featuredRowsOnly: boolean; skippedNoStops: number; totalScored: number } {
+export function forEachSweepBatch(db: Db, onBatch: (rows: SweepRowCtx[]) => void, batchRows = SWEEP_BATCH_ROWS): SweepScan {
   const featured = (getRowCount(db, `FROM predictions p JOIN prediction_outcomes o ON o.prediction_id = p.id
      WHERE p.features_json IS NOT NULL AND json_extract(p.features_json, '$.upstreamStopDelayedCount') IS NOT NULL
        AND p.our_p50 IS NOT NULL AND p.sched_arr_epoch IS NOT NULL AND o.our_error_sec IS NOT NULL`));
@@ -235,11 +279,39 @@ function loadSweepRows(db: Db): { rows: SweepRowCtx[]; featuredRowsOnly: boolean
      WHERE p.our_p50 IS NOT NULL AND p.sched_arr_epoch IS NOT NULL AND o.our_error_sec IS NOT NULL
        ${featuredRowsOnly ? "AND p.features_json IS NOT NULL AND json_extract(p.features_json, '$.upstreamStopDelayedCount') IS NOT NULL" : ''}
      ORDER BY p.run_id, p.generated_at`,
-  ).all() as Array<{ run_id: number; generated_at: number; our_p50: number; sched_arr_epoch: number; our_error_sec: number }>;
+  ).iterate() as Iterable<SweepRawRow>;
 
-  const runIds = [...new Set(raw.map((r) => r.run_id))];
+  const scan: SweepScan = { rows: 0, featuredRowsOnly, skippedNoStops: 0, totalScored };
+  let batch: SweepRawRow[][] = []; // one entry per run, rows in generated_at order
+  let inBatch = 0;
+  const flush = () => {
+    if (batch.length === 0) return;
+    const rows = buildSweepBatch(db, batch, scan);
+    batch = [];
+    inBatch = 0;
+    if (rows.length > 0) {
+      scan.rows += rows.length;
+      onBatch(rows);
+    }
+  };
+  let cur: SweepRawRow[] | null = null;
+  for (const r of raw) {
+    if (cur === null || cur[0]!.run_id !== r.run_id) {
+      if (inBatch >= batchRows) flush();
+      cur = [];
+      batch.push(cur);
+    }
+    cur.push(r);
+    inBatch++;
+  }
+  flush();
+  return scan;
+}
+
+/** Build SweepRowCtx for a batch of whole runs (see forEachSweepBatch). */
+function buildSweepBatch(db: Db, runs: SweepRawRow[][], scan: SweepScan): SweepRowCtx[] {
   const stopsByRun = new Map<number, StopEventRow[]>();
-  for (const part of chunk(runIds, 400)) {
+  for (const part of chunk(runs.map((rr) => rr[0]!.run_id), 400)) {
     const ph = part.map(() => '?').join(',');
     const evs = db.prepare(
       `SELECT run_id, stop_id, stop_sequence, sched_arr_epoch, sched_dep_epoch, actual_arr_epoch, actual_dep_epoch, cancelled
@@ -257,16 +329,10 @@ function loadSweepRows(db: Db): { rows: SweepRowCtx[]; featuredRowsOnly: boolean
 
   // per-run corridor traversals, fetched once over the run's own time span
   const rows: SweepRowCtx[] = [];
-  let skippedNoStops = 0;
-  let i = 0;
-  while (i < raw.length) {
-    const runId = raw[i]!.run_id;
-    let j = i;
-    while (j < raw.length && raw[j]!.run_id === runId) j++;
-    const runRows = raw.slice(i, j);
-    i = j;
+  for (const runRows of runs) {
+    const runId = runRows[0]!.run_id;
     const stops = stopsByRun.get(runId);
-    if (!stops || stops.length === 0) { skippedNoStops += runRows.length; continue; }
+    if (!stops || stops.length === 0) { scan.skippedNoStops += runRows.length; continue; }
     const scopeStops: RiskNoticeStop[] = stops;
     const scopes = runRows.map((r) => riskNoticeScope(scopeStops, r.generated_at));
     const segIds = [...new Set(scopes.flatMap((s) => s.segmentIds))];
@@ -298,11 +364,12 @@ function loadSweepRows(db: Db): { rows: SweepRowCtx[]; featuredRowsOnly: boolean
     }
   }
 
-  // cancelled preceding trains at each row's next stop (global fetch, per-row filter)
+  // cancelled preceding trains at each row's next stop (batch fetch, per-row
+  // filter to the same MAX window the traversals use — evidenceAt only ever
+  // counts departures inside its ≤ MAX_EVIDENCE_WINDOW_MIN window)
   const nextStops = [...new Set(rows.map((r) => r.scope.nextStopId).filter((s): s is string => s != null))];
   if (nextStops.length > 0) {
-    // reduce, not Math.min(...spread): 190k+ rows exceed the call-stack arg
-    // limit and threw RangeError in the nightly sweep on the live DB
+    // reduce, not Math.min(...spread): large batches exceed the call-stack arg limit
     const minAsOf = rows.reduce((m, r) => Math.min(m, r.asOf), Infinity);
     const maxAsOf = rows.reduce((m, r) => Math.max(m, r.asOf), -Infinity);
     const cancelled = new Map<string, number[]>();
@@ -322,17 +389,19 @@ function loadSweepRows(db: Db): { rows: SweepRowCtx[]; featuredRowsOnly: boolean
     }
     for (const row of rows) {
       if (row.scope.nextStopId == null) continue;
-      row.cancelledDeps = (cancelled.get(row.scope.nextStopId) ?? []).filter((d) => d <= row.asOf);
+      const since = row.asOf - MAX_EVIDENCE_WINDOW_MIN * 60_000;
+      row.cancelledDeps = (cancelled.get(row.scope.nextStopId) ?? []).filter((d) => d >= since && d <= row.asOf);
     }
   }
 
-  // consecutive-refresh linkage for the persistence candidate
+  // consecutive-refresh linkage for the persistence candidate (runs never
+  // straddle batches)
   for (let k = 1; k < rows.length; k++) {
     const prev = rows[k - 1]!;
     const cur = rows[k]!;
     if (prev.runId === cur.runId && cur.asOf > prev.asOf && cur.asOf - prev.asOf <= PERSISTENCE_MAX_GAP_MS) cur.prev = prev;
   }
-  return { rows, featuredRowsOnly, skippedNoStops, totalScored };
+  return rows;
 }
 
 function getRowCount(db: Db, fromWhere: string): number {
@@ -341,6 +410,8 @@ function getRowCount(db: Db, fromWhere: string): number {
 
 /** Evidence for a row at a window width (cached — the aggregate carries no config). */
 function evidenceAt(row: SweepRowCtx, windowMin: number): RiskNoticeEvidence {
+  // rows only carry evidence from the last MAX_EVIDENCE_WINDOW_MIN minutes
+  if (windowMin > MAX_EVIDENCE_WINDOW_MIN) throw new Error(`evidence window ${windowMin}m exceeds the replay's ${MAX_EVIDENCE_WINDOW_MIN}m`);
   let ev = row.evidenceByWindow.get(windowMin);
   if (!ev) {
     const since = row.asOf - windowMin * 60_000;
@@ -363,26 +434,36 @@ export function sweepRowFires(row: SweepRowCtx, cfg: RiskNoticeConfig): boolean 
   return riskNoticeFires(evidence, row.ourP50DelaySec, cfg, persisted);
 }
 
-/** Replay counts for one config over the evaluation set. */
-export function replayEvidence(rows: SweepRowCtx[], cfg: RiskNoticeConfig): RiskReplayCounts {
-  let fired = 0, corroborated = 0, actuallyLate = 0, caught = 0;
+const zeroCounts = (): RiskReplayCounts => ({ rows: 0, fired: 0, corroborated: 0, actuallyLate: 0, caught: 0 });
+
+/** Add one config's replay over `rows` into `into`. */
+function accumulateEvidence(into: RiskReplayCounts, rows: SweepRowCtx[], cfg: RiskNoticeConfig): void {
   for (const row of rows) {
     const wouldFire = sweepRowFires(row, cfg);
+    into.rows++;
     if (row.actualDelaySec >= 120) {
-      actuallyLate++;
-      if (wouldFire) caught++;
+      into.actuallyLate++;
+      if (wouldFire) into.caught++;
     }
     if (wouldFire) {
-      fired++;
-      if (row.actualDelaySec >= 60) corroborated++;
+      into.fired++;
+      if (row.actualDelaySec >= 60) into.corroborated++;
     }
   }
-  return { rows: rows.length, fired, corroborated, actuallyLate, caught };
+}
+
+/** Replay counts for one config over the evaluation set. */
+export function replayEvidence(rows: SweepRowCtx[], cfg: RiskNoticeConfig): RiskReplayCounts {
+  const c = zeroCounts();
+  accumulateEvidence(c, rows, cfg);
+  return c;
 }
 
 /** One config replayed over a db's evaluation set (fixture / ad-hoc use). */
 export function replayRiskNoticeEvidenceOnDb(db: Db, cfg: RiskNoticeConfig): RiskReplayCounts {
-  return replayEvidence(loadSweepRows(db).rows, cfg);
+  const c = zeroCounts();
+  forEachSweepBatch(db, (rows) => accumulateEvidence(c, rows, cfg));
+  return c;
 }
 
 export interface SweepConfigResult {
@@ -417,25 +498,24 @@ function labelFor(cfg: RiskNoticeConfig, suffix = ''): string {
  * the candidate toggles at default thresholds, plus a chosen default picked
  * by a stated rule — never by relaxing the gate.
  */
-export function sweepRiskNoticeThresholds(opts: { db?: Db } = {}): SweepOutcome {
+export function sweepRiskNoticeThresholds(opts: { db?: Db; batchRows?: number } = {}): SweepOutcome {
   const ownDb = opts.db ?? openTrenoDb(loadConfig());
   try {
-    const loaded = loadSweepRows(ownDb);
     const defaultConfig = { ...DEFAULT_RISK_NOTICE_CONFIG };
-    const defaultCounts = replayEvidence(loaded.rows, defaultConfig);
+    const defaultCounts = zeroCounts();
 
     const grid: SweepConfigResult[] = [];
     for (const minPrecedingTrains of [2, 3, 4]) {
       for (const evidenceWindowMin of [20, 45, 90]) {
         for (const minMedianRuntimeDeltaSec of [60, 90, 120]) {
           const config: RiskNoticeConfig = { ...defaultConfig, minPrecedingTrains, evidenceWindowMin, minMedianRuntimeDeltaSec };
-          grid.push({ config, label: labelFor(config), counts: replayEvidence(loaded.rows, config) });
+          grid.push({ config, label: labelFor(config), counts: zeroCounts() });
         }
       }
     }
     const toggle = (name: string, patch: Partial<RiskNoticeConfig>): SweepConfigResult => {
       const config: RiskNoticeConfig = { ...defaultConfig, ...patch };
-      return { config, label: labelFor(config, ' · ' + name), counts: replayEvidence(loaded.rows, config) };
+      return { config, label: labelFor(config, ' · ' + name), counts: zeroCounts() };
     };
     const toggles = [
       toggle('persistence', { requirePersistence: true }),
@@ -443,8 +523,15 @@ export function sweepRiskNoticeThresholds(opts: { db?: Db } = {}): SweepOutcome 
       toggle('adaptive-window', { adaptiveWindow: true }),
       toggle('all-candidates', { requirePersistence: true, weightSevereEvidence: true, adaptiveWindow: true }),
     ];
+    // one streamed pass; every config is replayed on each batch before the
+    // batch is dropped
+    const loaded = forEachSweepBatch(ownDb, (rows) => {
+      accumulateEvidence(defaultCounts, rows, defaultConfig);
+      for (const r of grid) accumulateEvidence(r.counts, rows, r.config);
+      for (const r of toggles) accumulateEvidence(r.counts, rows, r.config);
+    }, opts.batchRows);
 
-    const firingFloor = Math.max(1, Math.min(50, Math.round(loaded.rows.length * 0.01)));
+    const firingFloor = Math.max(1, Math.min(50, Math.round(loaded.rows * 0.01)));
     const precision = (r: SweepConfigResult): number | null => (r.counts.fired > 0 ? r.counts.corroborated / r.counts.fired : null);
     const eligible = grid.filter((r) => r.counts.fired >= firingFloor && (precision(r) ?? 0) >= MIN_PRECISION_TARGET);
     let chosen: SweepOutcome['chosen'] = null;
@@ -478,7 +565,7 @@ export function sweepRiskNoticeThresholds(opts: { db?: Db } = {}): SweepOutcome 
     }, null);
 
     return {
-      rowsEvaluated: loaded.rows.length,
+      rowsEvaluated: loaded.rows,
       featuredRowsOnly: loaded.featuredRowsOnly,
       skippedNoStops: loaded.skippedNoStops,
       totalScored: loaded.totalScored,

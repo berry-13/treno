@@ -24,7 +24,7 @@ import { gaugePrecipMm } from './weather-arpa.ts';
 import { eventFeatures, upstreamFeatures } from './events.ts';
 import { stopDepartures } from '#gtfs/schedule.ts';
 import { bareTrainNumber } from './discover.ts';
-import { romeWallToEpoch, romeYmd, secondsToHms } from '#core/time.ts';
+import { romeWallToEpoch, romeYmd, secondsToHms, romeHourLocale } from '#core/time.ts';
 
 export const HEURISTIC_MODEL_VERSION = 'heuristic-v1';
 
@@ -244,13 +244,23 @@ export function predictHeuristic(db: Db, run: RunRecord, state: FusedState, even
  *  or before `atMs` (rows materialized after the prediction instant are
  *  invisible, so training and serving see the same past). null when the two
  *  sources have never disagreed on this run — featureRow maps null to 0. */
+const LATEST_CONFLICT_SPREAD_SQL =
+  "SELECT spread_seconds FROM source_conflicts WHERE run_id=? AND field='delay_seconds' AND ts<=? ORDER BY ts DESC LIMIT 1";
+
 export function latestConflictSpread(db: Db, runId: number, atMs: number): number | null {
-  const r = getRow<{ spread_seconds: number }>(
-    db,
-    "SELECT spread_seconds FROM source_conflicts WHERE run_id=? AND field='delay_seconds' AND ts<=? ORDER BY ts DESC LIMIT 1",
-    [runId, atMs],
-  );
+  const r = getRow<{ spread_seconds: number }>(db, LATEST_CONFLICT_SPREAD_SQL, [runId, atMs]);
   return r?.spread_seconds ?? null;
+}
+
+/** latestConflictSpread with one prepared statement reused across calls —
+ *  for bulk callers (the trainer looks up ~1M rows; a fresh prepare per row
+ *  leaves ~1M native statements waiting on GC). */
+export function conflictSpreadLookup(db: Db): (runId: number, atMs: number) => number | null {
+  const stmt = db.prepare(LATEST_CONFLICT_SPREAD_SQL);
+  return (runId, atMs) => {
+    const r = stmt.get(runId, atMs) as { spread_seconds: number } | undefined;
+    return r?.spread_seconds ?? null;
+  };
 }
 
 /** Context features the heuristic doesn't use but future trained models do.
@@ -428,7 +438,7 @@ export function loadRiskNoticeConfig(): RiskNoticeConfig {
 
 /** Rome-local rush hours for candidate (c) (7–9 / 17–19). */
 export function isRushHourRome(epochMs: number): boolean {
-  const h = Number(new Date(epochMs).toLocaleString('en-GB', { timeZone: 'Europe/Rome', hour: 'numeric', hour12: false })) || 12;
+  const h = Number(romeHourLocale(new Date(epochMs))) || 12;
   return (h >= 7 && h < 9) || (h >= 17 && h < 19);
 }
 
@@ -732,7 +742,7 @@ function learnedConnectionProbability(bufferSec: number, aDelaySec: number, bDel
     if (!connModelCache || connModelCache.mtime !== mtime) {
       connModelCache = { mtime, model: JSON.parse(readFileSync(file, 'utf8')) };
     }
-    const hour = Number(new Date(depEpochMs).toLocaleString('en-GB', { timeZone: 'Europe/Rome', hour: 'numeric', hour12: false })) || 12;
+    const hour = Number(romeHourLocale(new Date(depEpochMs))) || 12;
     const row = connectionRow(bufferSec, aDelaySec, bDelaySec, hour);
     return Math.max(0.001, Math.min(0.999, predictGBM(connModelCache.model!.gbm as never, row)));
   } catch {

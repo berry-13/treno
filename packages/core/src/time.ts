@@ -12,6 +12,19 @@ const hmsFmt = new Intl.DateTimeFormat('en-GB', {
   timeZone: ROME_TZ, hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit',
 });
 
+const hourLocaleFmt = new Intl.DateTimeFormat('en-GB', { timeZone: ROME_TZ, hour: 'numeric', hour12: false });
+
+/**
+ * Exactly `d.toLocaleString('en-GB', { timeZone: 'Europe/Rome', hour: 'numeric', hour12: false })`
+ * (the hour feature of every trained model) from one cached formatter.
+ * toLocaleString builds a fresh native ICU formatter per call (~10 KB, freed
+ * only when V8 collects its tiny wrapper): the nightly trainer called it per
+ * row and grew ~1.6 GB of off-heap RSS that way, and it is ~50x slower.
+ */
+export function romeHourLocale(d: Date): string {
+  return Number.isNaN(d.getTime()) ? 'Invalid Date' : hourLocaleFmt.format(d);
+}
+
 /** Rome wall-clock calendar date of an instant, as YYYY-MM-DD. */
 export function romeYmd(epochMs: number): string {
   return ymdFmt.format(new Date(epochMs));

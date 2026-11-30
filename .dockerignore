@@ -8,3 +8,4 @@ apps/ios
 *.log
 DerivedData
 .DS_Store
+collector-go/.work

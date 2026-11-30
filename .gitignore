@@ -9,3 +9,4 @@ DerivedData/
 *.xcuserdata/
 apps/ios/Treno/Info.plist
 data/exports/
+collector-go/.work/

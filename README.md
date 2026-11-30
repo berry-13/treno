@@ -634,6 +634,11 @@ Additional env for the mirror:
 TRENO_CLICKHOUSE_URL   unset = SQLite-only (local dev default)
 ```
 
+Go collector (opt-in): the image also ships `/usr/local/bin/treno-collector`,
+a drop-in Go port of the collector (same env, data dir, schema and
+ClickHouse rows; much less RAM). Switch by setting the collector service's
+command to `["treno-collector"]`; see [docs/go-collector.md](docs/go-collector.md).
+
 ## Training data export (GOAL §71)
 
 Export point-in-time training sets as Parquet — one row per scored prediction

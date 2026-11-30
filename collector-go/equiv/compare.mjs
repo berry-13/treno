@@ -7,7 +7,7 @@
  *
  *   node compare.mjs <nodeOut> <goOut>
  */
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 
@@ -48,15 +48,28 @@ function diffMulti(name, a, b, norm) {
   }
 }
 diffMulti('SQLite (all non-GTFS tables, typed values)', lines(join(A, 'db.tsv')), lines(join(B, 'db.tsv')), normDb);
-diffMulti('ClickHouse rows (JSONEachRow, insertion multiset)', lines(join(A, 'ch.jsonl')), lines(join(B, 'ch.jsonl')), normCh);
-
-// ClickHouse insertion ORDER per table (what a sink would send)
-for (const side of [[A, 'node'], [B, 'go']]) side.push(lines(join(side[0], 'ch.jsonl')).map(normCh));
+// ClickHouse rows: streamed (a full day is > 1 GB); compared as an ordered
+// sequence per line, which also implies the same multiset per table.
+function* readLines(p) {
+  const fd = openSync(p, 'r'); const buf = Buffer.alloc(1 << 22); let rest = '';
+  for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n === 0) break; const parts = (rest + buf.toString('utf8', 0, n)).split('\n'); rest = parts.pop(); yield* parts; }
+  if (rest) yield rest; closeSync(fd);
+}
 {
-  const a = lines(join(A, 'ch.jsonl')).map(normCh), b = lines(join(B, 'ch.jsonl')).map(normCh);
-  const same = a.length === b.length && a.every((l, i) => l === b[i]);
-  console.log(`\n== ClickHouse row order: ${same ? 'IDENTICAL sequence' : 'DIFFERENT sequence'}`);
-  if (!same) failed = true;
+  const ia = readLines(join(A, 'ch.jsonl')), ib = readLines(join(B, 'ch.jsonl'));
+  const per = new Map(); let firstDiff = null; let i = 0;
+  for (;;) {
+    const a = ia.next(), b = ib.next();
+    if (a.done && b.done) break;
+    const la = a.done ? null : normCh(a.value), lb = b.done ? null : normCh(b.value);
+    const t = (la ?? lb).slice(0, (la ?? lb).indexOf('\t'));
+    const e = per.get(t) ?? { rows: 0, diff: 0 }; e.rows++;
+    if (la !== lb) { e.diff++; if (!firstDiff) firstDiff = `#${i}\n      node: ${String(la).slice(0, 500)}\n      go:   ${String(lb).slice(0, 500)}`; }
+    per.set(t, e); i++;
+  }
+  console.log('\n== ClickHouse rows (JSONEachRow, same sequence)');
+  for (const [t, e] of [...per].sort()) { if (e.diff) failed = true; console.log(`${e.diff ? 'DIFF' : 'OK  '} ${t.padEnd(26)} rows=${e.rows}${e.diff ? ' differing=' + e.diff : ''}`); }
+  if (firstDiff) console.log('   first difference ' + firstDiff);
 }
 
 // raw snapshot files: same names, same decompressed payloads; compressed size totals

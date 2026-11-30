@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -56,8 +54,19 @@ func replayMain(args []string) {
 	if f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err == nil {
 		core.LogOut = f
 	}
-	var chLines []string
-	store.CH.Capture = func(table, line string) { chLines = append(chLines, table+"\t"+line) }
+	chFile, err := os.Create(filepath.Join(outDir, "ch.jsonl"))
+	if err != nil {
+		panic(err)
+	}
+	chw := bufio.NewWriterSize(chFile, 1<<20)
+	chRows := 0
+	store.CH.Capture = func(table, line string) {
+		chw.WriteString(table)
+		chw.WriteByte('\t')
+		chw.WriteString(line)
+		chw.WriteByte('\n')
+		chRows++
+	}
 
 	cfg := core.LoadConfig()
 	db, err := gtfs.OpenTrenoDb(cfg)
@@ -151,13 +160,10 @@ func replayMain(args []string) {
 			fmt.Fprintf(os.Stderr, "go replay: %d/%d (%ds)\n", n+1, len(events), int(time.Since(t0).Seconds()))
 		}
 	}
-	w, _ := os.Create(filepath.Join(outDir, "ch.jsonl"))
-	bw := bufio.NewWriter(w)
-	io.WriteString(bw, strings.Join(chLines, "\n")+"\n")
-	bw.Flush()
-	w.Close()
+	chw.Flush()
+	chFile.Close()
 	_ = db.Close()
-	fmt.Fprintf(os.Stderr, "go replay: done %d events in %ds, %d ch rows\n", len(events), int(time.Since(t0).Seconds()), len(chLines))
+	fmt.Fprintf(os.Stderr, "go replay: done %d events in %ds, %d ch rows\n", len(events), int(time.Since(t0).Seconds()), chRows)
 }
 
 // ReplayMain is the `treno-equiv replay` entry point.

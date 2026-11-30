@@ -120,7 +120,7 @@ equivalence tooling in `collector-go/equiv/`.
 
 | | Node | Go | Why |
 |---|---|---|---|
-| raw `.json.zst` bytes | libzstd level 3 | klauspost/compress `SpeedDefault`, no checksum | Pure Go. Decompressed payloads are identical; `source_snapshots.bytes` and the file sizes differ (+0.3–0.7 %). |
+| raw `.json.zst` bytes | libzstd level 3 | klauspost/compress `SpeedBetterCompression`, no checksum | Pure Go. Decompressed payloads are identical; `source_snapshots.bytes` and file sizes differ: about 4 % smaller on the archived VT payloads, 1.6 % smaller on MIA. |
 | Discovery writes | autocommit per statement | one transaction per pass | Same rows, far fewer WAL commits. |
 | Probes | a new probe run can start every tick while one is still running | single-flight | The TS gate is the `probe_results` row written at the end of a run, so a slow national probe started duplicate runs (extra VT requests). |
 | Shutdown | `process.exit` drops up to 30 s of queued ClickHouse rows | flushes the queue before exit | Only loses less. |
@@ -186,3 +186,47 @@ both against the same data dir at once (as with two Node collectors).
   403s in `provider_health` in the first hour; roll back if they appear.
 * JS string edge cases the archive never contains (lone UTF-16 surrogates
   in provider JSON, the Turkish dotted İ in a location name) are approximated.
+
+## Results
+
+Measured on zimacube (12-core i5-1235U), 2026-11-30. All runs offline
+against the live collector's archived responses of 2026-11-22 (MIA 7,010 +
+ViaggiaTreno 56,684 payloads) and 2026-11-28 (MIA).
+
+### Equivalence
+
+| Check | Scope | Result |
+|---|---|---|
+| Parsing | 72,277 archived payloads (MIA + VT) | byte-identical snapshot JSON and relevant hashes |
+| GTFS load | Trenord feed, 493,392 rows | identical `gtfs_*` tables |
+| Deterministic replay, residual GBM model | full day: 126,943 poll results | every SQLite table identical (typed values, incl. `state_json`, `features_json`); 2,302,973 ClickHouse rows identical **in the same order**; 63,707 raw files with identical payloads |
+| Deterministic replay, no model | 3,000 poll results | identical |
+| Real-time side-by-side, 60 min, `TRENO_MAX_TRACKED=80` | both daemons concurrently | same runs (99.8 %), snapshot versions (97 %), observations (98 %), alerts (99 %), segments (99 %); "latest value" rows (final stop events, `train_state`) differ by which poll landed last before shutdown, as expected for two independent pollers. No errors, identical warnings, no ClickHouse insert failures. |
+
+### Resources (60 min side-by-side, after a 2 min warm-up)
+
+| | Node (tsx) | Go | |
+|---|---|---|---|
+| CPU, average | 3.33 % | 2.03 % | −39 % |
+| CPU, p95 | 5.0 % | 2.8 % | |
+| RSS, average / max | 580 / 657 MB | 119 / 128 MB | −80 % |
+| Disk writes (`/proc/<pid>/io`) | 1,252 MB | 1,166 MB | −7 % |
+
+Full-day deterministic replay (same work for both, no network): Node 663 s
+CPU, Go 407 s CPU (−39 %).
+
+### Behavioural notes from the side-by-side
+
+* The Go gate actually reaches the configured 400 ms spacing; Node's event
+  loop, busy with synchronous SQLite work, stretched it to ~470 ms. With a
+  ViaggiaTreno backlog (demand above the gate's rate, as at the morning peak)
+  the Go collector therefore sent ~18 % more VT requests per hour
+  (8,961 vs 7,614) for the same tracked runs. If that matters for the WAF,
+  raise the spacing in `internal/providers/http.go` (`MinIntervalMs` default)
+  before switching.
+* `probe_results`: Node wrote 20 rows in the hour (a new national probe
+  started every tick while the previous one was still queued behind the VT
+  backlog), Go wrote 2.
+* Node's ClickHouse mirror lost its last ~30 s of rows at shutdown
+  (`source_snapshots` 16,199 in CH vs 16,325 in SQLite); Go's matched SQLite
+  exactly.

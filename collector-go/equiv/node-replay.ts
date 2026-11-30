@@ -7,7 +7,7 @@
  *
  *   TRENO_DATA_DIR=<copy of base dir> npx tsx collector-go/equiv/node-replay.ts <trace.jsonl> <outDir>
  */
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, mkdirSync, openSync, writeSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 
@@ -42,8 +42,11 @@ const { parseVtTrain, vtRelevantHash } = await import('#providers/vt.ts');
 const { refreshCalendar } = await import('#collector/events.ts');
 const { Collector } = await import('#collector/poller.ts');
 
-const chLines: string[] = [];
-(ch as unknown as { queue: (t: string, r: unknown) => void }).queue = (t, r) => { chLines.push(t + '\t' + JSON.stringify(r)); };
+const chFd = openSync(join(outDir, 'ch.jsonl'), 'w');
+let chRows = 0;
+let chBuf: string[] = [];
+const chFlush = () => { if (chBuf.length) { writeSync(chFd, chBuf.join('')); chBuf = []; } };
+(ch as unknown as { queue: (t: string, r: unknown) => void }).queue = (t, r) => { chBuf.push(t + '\t' + JSON.stringify(r) + '\n'); chRows++; if (chBuf.length >= 10000) chFlush(); };
 (ch as unknown as { client: unknown }).client = { insert: async () => {} }; // enabled → queue() is reached
 
 const cfg = loadConfig();
@@ -107,7 +110,8 @@ for (const e of events) {
   }
   if (++n % 10000 === 0) process.stderr.write(`node replay: ${n}/${events.length} (${Math.round((RealDate.now() - t0) / 1000)}s)\n`);
 }
-writeFileSync(join(outDir, 'ch.jsonl'), chLines.join('\n') + '\n');
+chFlush();
+closeSync(chFd);
 db.close();
 realWrite('');
-process.stderr.write(`node replay: done ${n} events in ${Math.round((RealDate.now() - t0) / 1000)}s, ${chLines.length} ch rows\n`);
+process.stderr.write(`node replay: done ${n} events in ${Math.round((RealDate.now() - t0) / 1000)}s, ${chRows} ch rows\n`);

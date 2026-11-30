@@ -41,11 +41,13 @@ var (
 	zenc     *zstd.Encoder
 )
 
-// encoder mirrors zstdCompressSync defaults: level 3, no checksum, content size in header.
+// encoder: no checksum, content size in header (like zstdCompressSync), but
+// SpeedBetterCompression: on the archived payloads it writes ~4 % fewer bytes
+// than Node's libzstd level 3 (klauspost SpeedDefault was +0.8 %).
 func encoder() *zstd.Encoder {
 	zencOnce.Do(func() {
 		var err error
-		zenc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(false), zstd.WithEncoderConcurrency(1))
+		zenc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithEncoderCRC(false), zstd.WithEncoderConcurrency(1))
 		if err != nil {
 			panic(err)
 		}

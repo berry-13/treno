@@ -47,5 +47,5 @@ for t in train_runs train_observations train_stop_events predictions prediction_
 done
 echo "=== ClickHouse insert errors (system.query_log)"
 curl -fs "http://127.0.0.1:$chport/" --data-binary "SYSTEM FLUSH LOGS" >/dev/null || true
-curl -fs "http://127.0.0.1:$chport/" --data-binary "SELECT current_database, count() FROM system.query_log WHERE query_kind='Insert' AND type != 'QueryFinish' GROUP BY 1" || true
+curl -fs "http://127.0.0.1:$chport/" --data-binary "SELECT current_database, count() FROM system.query_log WHERE query_kind='Insert' AND type IN ('ExceptionBeforeStart','ExceptionWhileProcessing') GROUP BY 1" || true; echo '(no rows = no failed inserts)'
 docker rm -f $ch >/dev/null

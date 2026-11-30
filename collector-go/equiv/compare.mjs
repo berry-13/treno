@@ -10,6 +10,7 @@
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
+import { StringDecoder } from 'node:string_decoder';
 
 const [A, B] = process.argv.slice(2);
 let failed = false;
@@ -51,9 +52,10 @@ diffMulti('SQLite (all non-GTFS tables, typed values)', lines(join(A, 'db.tsv'))
 // ClickHouse rows: streamed (a full day is > 1 GB); compared as an ordered
 // sequence per line, which also implies the same multiset per table.
 function* readLines(p) {
-  const fd = openSync(p, 'r'); const buf = Buffer.alloc(1 << 22); let rest = '';
-  for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n === 0) break; const parts = (rest + buf.toString('utf8', 0, n)).split('\n'); rest = parts.pop(); yield* parts; }
-  if (rest) yield rest; closeSync(fd);
+  // StringDecoder carries a multi-byte character split across reads
+  const fd = openSync(p, 'r'); const buf = Buffer.alloc(1 << 22); const dec = new StringDecoder('utf8'); let rest = '';
+  for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n === 0) break; const parts = (rest + dec.write(buf.subarray(0, n))).split('\n'); rest = parts.pop(); yield* parts; }
+  rest += dec.end(); if (rest) yield rest; closeSync(fd);
 }
 {
   const ia = readLines(join(A, 'ch.jsonl')), ib = readLines(join(B, 'ch.jsonl'));

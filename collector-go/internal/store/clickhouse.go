@@ -257,8 +257,10 @@ func (s *CHSink) insert(table string, rows []string) error {
 	return nil
 }
 
-// Close stops the timer and flushes what is queued (the Node collector exits
-// without flushing; flushing here only ever loses less mirror lag).
+// Close stops the timer and drains the queue (the Node collector exits
+// without flushing; flushing here only ever loses less mirror lag). It waits
+// for inserts already in flight, then flushes what queued up behind them,
+// giving up after closeDeadline (a dead server must not block shutdown).
 func (s *CHSink) Close() {
 	s.mu.Lock()
 	s.retry = map[string]*retryState{}
@@ -268,8 +270,32 @@ func (s *CHSink) Close() {
 		s.timer = nil
 	}
 	s.mu.Unlock()
-	s.Flush("")
+	if s.client == nil {
+		return
+	}
+	deadline := time.Now().Add(closeDeadline)
+	for {
+		s.Flush("")
+		s.mu.Lock()
+		busy, pending := false, false
+		for t, q := range s.queues {
+			if s.flushing[t] {
+				busy = true
+			}
+			if len(q) > 0 && s.retry[t] == nil {
+				pending = true
+			}
+		}
+		s.mu.Unlock()
+		if (!busy && !pending) || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
+
+// closeDeadline bounds Close: one request timeout plus margin.
+var closeDeadline = 35 * time.Second
 
 // QueuedRows reports the queue depth per table (diagnostics).
 func (s *CHSink) QueuedRows() int {

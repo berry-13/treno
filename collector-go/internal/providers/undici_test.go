@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Raw server: records the exact request head bytes, answers gzip + chunked
@@ -118,5 +120,41 @@ func TestEnvMs(t *testing.T) {
 	t.Setenv("X_SPACING", "-5")
 	if envMs("X_SPACING", 400) != 400 {
 		t.Fatal("negative falls back")
+	}
+}
+
+// The request context bounds the body too: headers then a stalled body must
+// time out (jsFetch's AbortSignal.timeout semantics; Codex review on #8).
+func TestUndiciContextCoversBody(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		bufio.NewReader(c).ReadString('\n')
+		fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+		time.Sleep(3 * time.Second)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+ln.Addr().String()+"/", nil)
+	start := time.Now()
+	res, err := (&http.Client{Transport: newUndiciTransport()}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(res.Body)
+	res.Body.Close()
+	if err == nil {
+		t.Fatal("stalled body read succeeded")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("body read not bounded by the context: %v", d)
 	}
 }

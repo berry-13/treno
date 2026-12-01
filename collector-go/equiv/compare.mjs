@@ -79,7 +79,8 @@ function walk(d, base = d, acc = []) { for (const f of readdirSync(d)) { const p
 const ra = walk(join(A, 'data', 'raw')).sort(), rb = walk(join(B, 'data', 'raw')).sort();
 let sizeA = 0, sizeB = 0, payloadDiff = 0;
 const setB = new Set(rb);
-const missing = ra.filter((f) => !setB.has(f)), extra = rb.filter((f) => !new Set(ra).has(f));
+const setA = new Set(ra);
+const missing = ra.filter((f) => !setB.has(f)), extra = rb.filter((f) => !setA.has(f));
 for (const f of ra) {
   if (!setB.has(f)) continue;
   const ba = readFileSync(join(A, 'data', 'raw', f)), bb = readFileSync(join(B, 'data', 'raw', f));

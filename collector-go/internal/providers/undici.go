@@ -170,15 +170,16 @@ func (t *undiciTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			ic = &idleConn{c: c, br: bufio.NewReaderSize(c, 32<<10)}
 		}
-		// abort a pending write/read when the context ends before headers
+		// the context bounds the whole exchange, body included (like an
+		// AbortSignal on fetch); stop() is called when the body is closed
 		stop := context.AfterFunc(ctx, func() { ic.c.SetDeadline(time.Unix(1, 0)) })
 		_, err := io.WriteString(ic.c, head)
 		var res *http.Response
 		if err == nil {
 			res, err = http.ReadResponse(ic.br, req)
 		}
-		stopped := stop()
 		if err != nil {
+			stop()
 			ic.c.Close()
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -189,13 +190,8 @@ func (t *undiciTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			return nil, err
 		}
-		if !stopped {
-			ic.c.Close()
-			return nil, ctx.Err()
-		}
-		_ = ic.c.SetDeadline(time.Time{})
 		keep := !res.Close && !strings.EqualFold(res.Header.Get("Connection"), "close")
-		res.Body = &pooledBody{rc: res.Body, t: t, key: key, ic: *ic, keep: keep}
+		res.Body = &pooledBody{rc: res.Body, t: t, key: key, ic: *ic, keep: keep, stop: stop}
 		return res, nil
 	}
 }
@@ -208,6 +204,7 @@ type pooledBody struct {
 	keep bool
 	eof  bool
 	done bool
+	stop func() bool
 }
 
 func (b *pooledBody) Read(p []byte) (int, error) {
@@ -224,7 +221,8 @@ func (b *pooledBody) Close() error {
 	}
 	b.done = true
 	err := b.rc.Close()
-	if b.keep && b.eof && b.ic.br.Buffered() == 0 {
+	// stop() false: the cancellation already fired (deadline poisoned) — never pool
+	if b.stop() && b.keep && b.eof && b.ic.br.Buffered() == 0 {
 		b.t.putIdle(b.key, b.ic)
 	} else {
 		b.ic.c.Close()

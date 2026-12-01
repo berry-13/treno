@@ -71,6 +71,11 @@ jobs:
           TRENO_IMAGE: ghcr.io/${{ github.repository }}:latest
         run: docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --no-build collector api clickhouse
 
+      - name: Go collector self-check in the pushed image (TLS roots, tzdata, HTTPS)
+        env:
+          TRENO_IMAGE: ghcr.io/${{ github.repository }}:latest
+        run: docker run --rm --user 1000:1000 -e HOME=/tmp "$TRENO_IMAGE" treno-collector --selfcheck=online
+
       - name: Wait for API health
         run: |
           for i in $(seq 1 60); do

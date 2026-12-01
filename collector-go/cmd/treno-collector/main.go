@@ -16,6 +16,7 @@ import (
 	"github.com/berry-13/treno/collector-go/internal/collector"
 	"github.com/berry-13/treno/collector-go/internal/core"
 	"github.com/berry-13/treno/collector-go/internal/gtfs"
+	"github.com/berry-13/treno/collector-go/internal/selfcheck"
 	"github.com/berry-13/treno/collector-go/internal/store"
 )
 
@@ -38,6 +39,12 @@ func parseArgs(args []string) (watch []string, duration float64, hasDuration, on
 }
 
 func main() {
+	for _, a := range os.Args[1:] {
+		if a == "--selfcheck" || strings.HasPrefix(a, "--selfcheck=") {
+			cfg := core.LoadConfig()
+			os.Exit(selfcheck.Main(strings.TrimPrefix(strings.TrimPrefix(a, "--selfcheck"), "="), cfg.GtfsURL, cfg.UserAgent))
+		}
+	}
 	watch, duration, hasDuration, once := parseArgs(os.Args[1:])
 	cfg := core.LoadConfig()
 	w := make([]any, len(watch))

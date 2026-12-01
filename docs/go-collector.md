@@ -206,6 +206,40 @@ both against the same data dir at once (as with two Node collectors).
 * JS string edge cases the archive never contains (lone UTF-16 surrogates
   in provider JSON, the Turkish dotted İ in a location name) are approximated.
 
+### Runtime environment (what the replay/stub could not see)
+
+The first production switch (image `sha-ce48d6a`, 2026-12-01 16:33) crash-looped
+on startup: `Get https://www.dati.lombardia.it/...: tls: failed to verify
+certificate`. node:24-slim has no `/etc/ssl/certs` at all; Node never noticed
+because it ships its own Mozilla roots, while Go uses the OS store. The
+equivalence tooling ran everything against a plain-HTTP local stub, so no real
+TLS chain was ever verified. Fixes and the review of the other environment
+assumptions:
+
+| Assumption | Status |
+|---|---|
+| **TLS roots** | The binary embeds `golang.org/x/crypto/x509roots/fallback` (Mozilla roots, used only when the OS has none), imported by the HTTP layer (`internal/providers/roots.go`), so every binary that makes requests has it. The default image now also installs `ca-certificates` (distroless already had them). |
+| **Timezone data** | `time/tzdata` is embedded (`internal/core/rometime.go`); Europe/Rome resolves with no `/usr/share/zoneinfo`. `TZ` unset = UTC, the same as the Node containers (matters only for ISO strings without an offset, which `Date.parse` reads as local time). |
+| **DNS** | Static `netgo` resolver: reads `/etc/resolv.conf` and `/etc/hosts` that Docker provides; no cgo/NSS needed. |
+| **Proxies** | Ignored, like Node's `fetch`. The GTFS download now uses the providers' client too (it used `http.DefaultClient`, which honours `HTTP(S)_PROXY`, and Go's header order). |
+| **HTTPS to MIA, GTFS, weather, ESPN, APNs** | All verified offline against the real chains (captured 2026-12-01: GlobalSign R46, ISRG X1, USERTrust, Actalis, DigiCert G3) by the self-check. |
+| **User 1000:1000, `HOME=/tmp`** | The binary only writes under `TRENO_DATA_DIR`; SQLite temp files go to `/tmp` (present in both images). |
+| **APNs** | Plain `net/http` HTTP/2 to Apple. Uses the same roots (USERTrust chain verified). |
+
+`treno-collector --selfcheck` verifies, inside the image, the captured TLS
+chains of every HTTPS host the collector uses, plus the Europe/Rome offsets.
+`--selfcheck=online` also does a real DNS + HTTPS GET of `TRENO_GTFS_URL`
+with the collector's own client. CI runs it in both images (amd64 and arm64)
+as user 1000: as shipped, again with the system CA store hidden
+(`SSL_CERT_FILE/SSL_CERT_DIR` pointing nowhere) to prove the embedded roots
+carry it, and online. The `docker` workflow runs the online check on the
+pushed image before its compose smoke test. **Before switching a stack,
+run:**
+
+```sh
+docker run --rm ghcr.io/berry-13/treno:<tag> treno-collector --selfcheck=online
+```
+
 ## Results
 
 Measured on zimacube (12-core i5-1235U), 2026-11-30. All runs offline

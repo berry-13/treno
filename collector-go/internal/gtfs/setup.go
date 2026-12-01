@@ -2,13 +2,13 @@ package gtfs
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/berry-13/treno/collector-go/internal/core"
+	"github.com/berry-13/treno/collector-go/internal/providers"
 	"github.com/berry-13/treno/collector-go/internal/store"
 )
 
@@ -45,14 +45,19 @@ var HTTPGet = func(url, ua, accept string) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("user-agent", ua)
-	req.Header.Set("accept", accept)
-	res, err := http.DefaultClient.Do(req)
+	// same client as the providers: undici header order, no proxy env (Node's
+	// fetch ignores HTTP(S)_PROXY too), system or embedded fallback roots
+	req.Header.Set("Accept", accept)
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept-Language", "*")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+	res, err := providers.Client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer res.Body.Close()
-	b, err := io.ReadAll(res.Body)
+	b, err := providers.DecodeBody(res)
 	return res.StatusCode, b, err
 }
 

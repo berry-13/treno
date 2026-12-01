@@ -38,16 +38,47 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
 
-  image-target:
+  # The shipped images must be able to do what production does on its first
+  # request: verify real TLS chains and resolve Europe/Rome. The replay/stub
+  # tests cannot see this (plain HTTP to a local stub); production
+  # crash-looped on it on 2026-12-01 (node:24-slim had no CA store).
+  image-selfcheck:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: collector-go, platform: linux/amd64, bin: /usr/local/bin/treno-collector }
+          - { target: collector-go, platform: linux/arm64, bin: /usr/local/bin/treno-collector }
+          - { target: '',           platform: linux/amd64, bin: treno-collector }   # default (Node) image, as deployed
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - name: Build collector-go target (amd64 + arm64)
+      - name: Build ${{ matrix.target || 'default' }} (${{ matrix.platform }})
         uses: docker/build-push-action@v6
         with:
           context: .
-          target: collector-go
-          platforms: linux/amd64,linux/arm64
-          push: false
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: treno-selfcheck:ci
           cache-from: type=gha
+      - name: Self-check as shipped (system CA store + embedded roots, tzdata), user 1000
+        run: |
+          out=$(docker run --rm --platform ${{ matrix.platform }} --user 1000:1000 -e HOME=/tmp --entrypoint ${{ matrix.bin }} treno-selfcheck:ci --selfcheck)
+          echo "$out"
+          if [ -z "${{ matrix.target }}" ]; then echo "$out" | grep -q 'system CA files: /etc/ssl/certs/ca-certificates.crt'; fi
+      - name: Self-check with NO system roots (embedded fallback must carry it)
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} --user 1000:1000 -e HOME=/tmp \
+            -e SSL_CERT_FILE=/nonexistent/ca.crt -e SSL_CERT_DIR=/nonexistent \
+            --entrypoint ${{ matrix.bin }} treno-selfcheck:ci --selfcheck
+      - name: Online self-check (DNS + HTTPS GET of TRENO_GTFS_URL with the collector's client)
+        run: |
+          for i in 1 2 3; do
+            docker run --rm --platform ${{ matrix.platform }} --user 1000:1000 -e HOME=/tmp \
+              --entrypoint ${{ matrix.bin }} treno-selfcheck:ci --selfcheck=online && exit 0
+            sleep 10
+          done
+          exit 1

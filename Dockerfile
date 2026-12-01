@@ -40,6 +40,14 @@ ENTRYPOINT ["/usr/local/bin/treno-collector"]
 
 # ---- default image (Node) ----
 FROM node:24-slim
+# System CA roots. node:24-slim ships none (Node uses its own bundled Mozilla
+# roots, so the Node roles never noticed); the Go collector uses the OS store
+# and crash-looped on the GTFS download without it (2026-12-01). The binary
+# also embeds fallback roots now; this keeps the OS store current with image
+# rebuilds. `treno-collector --selfcheck` verifies it in CI.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 

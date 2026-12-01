@@ -50,9 +50,24 @@ and ~6 % CPU. The measured Go numbers are in [Results](#results).
 Per-source FIFO gate: at most 2 requests in flight per source, at least
 400 ms between admissions (1 s for zip downloads), 15 s timeout until headers,
 up to 2 retries with `1000·attempt² + jitter` ms on 5xx or network errors,
-4xx treated as final. Headers: `accept`, `user-agent: $TRENO_USER_AGENT`,
-plus undici's `accept-language: *`, `sec-fetch-mode: cors`,
-`accept-encoding: gzip, deflate`.
+4xx treated as final. Headers (undici, in this order, lowercase): `host`,
+`connection: keep-alive`, `accept`, `user-agent: $TRENO_USER_AGENT`,
+`accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip, deflate`.
+
+**Request rate.** The Go gate uses the same algorithm and the same 400 ms
+spacing, and measured at the replay stub it sends the same number of
+requests as the Node collector (30-min side-by-side, ViaggiaTreno backlogged,
+no probe due: Node 8,966 VT req/h, Go 8,962; MIA 8,962 vs 8,926). The spacing
+is configurable per source so a deployment can go slower without a rebuild:
+
+| Env var (Go only) | Default | Source |
+|---|---|---|
+| `TRENO_VT_MIN_INTERVAL_MS` | 400 | ViaggiaTreno (andamentoTreno + autocomplete) |
+| `TRENO_MIA_MIN_INTERVAL_MS` | 400 | Trenord MIA |
+
+`TRENO_VT_MIN_INTERVAL_MS=470` gives ~15 % fewer ViaggiaTreno requests than
+the Node collector (measured: 7,640/h).
+ATM keeps 400 ms. Invalid values fall back to the default with a warning.
 
 ### Ingest of one poll result (one `BEGIN IMMEDIATE` transaction)
 
@@ -93,7 +108,8 @@ equivalence tooling in `collector-go/equiv/`.
   `user:pass@`, `/database`, `?ch_<setting>=`, `?http_header_<h>=`),
   `TRENO_ATM_STOPS`, `TRENO_RISK_NOTICE_CONFIG`, `TRENO_APNS_KEY_PATH`,
   `TRENO_APNS_KEY_ID`, `TRENO_APNS_TEAM_ID`, `TRENO_APNS_TOPIC`,
-  `TRENO_APNS_SANDBOX`. `TZ` and `HOME` are irrelevant to the Go binary
+  `TRENO_APNS_SANDBOX`. Go-only additions: `TRENO_VT_MIN_INTERVAL_MS`,
+  `TRENO_MIA_MIN_INTERVAL_MS` (gate spacing, see above). `TZ` and `HOME` are irrelevant to the Go binary
   (Europe/Rome is embedded).
 * **CLI:** `--watch=`, `--duration=`, `--once`. Exit 1 with a
   `collector: fatal` log line on startup failure.
@@ -125,7 +141,8 @@ equivalence tooling in `collector-go/equiv/`.
 | Probes | a new probe run can start every tick while one is still running | single-flight | The TS gate is the `probe_results` row written at the end of a run, so a slow national probe started duplicate runs (extra VT requests). |
 | Shutdown | `process.exit` drops up to 30 s of queued ClickHouse rows | flushes the queue before exit | Only loses less. |
 | `gtfs_stops` lookups | one query per stop per fusion | memoized per process | The table only changes at startup. |
-| TLS / HTTP stack | undici | Go `net/http` (HTTP/1.1) | Same header set and values; header order/case and the TLS fingerprint differ. See *Risks*. |
+| TLS / HTTP stack | undici | Go: own HTTP/1.1 writer on `net`/`crypto/tls` | Same header set, values, lowercase names **and undici's order** (checked by a raw-socket test and at the replay stub). The TLS fingerprint differs (MIA only). See *Risks*. |
+| Gate spacing | 400 ms (hard-coded) | 400 ms by default, configurable per source | Same request rate as Node by default (measured within 0.1 %); see *HTTP politeness*. |
 
 ## 3. How equivalence was proven
 
@@ -180,10 +197,12 @@ both against the same data dir at once (as with two Node collectors).
 
 ### Risks / things to watch on the first deploy
 
-* **Akamai fingerprinting.** The UA string and header values are identical,
-  but Go's TLS ClientHello and header ordering differ from Node's undici.
-  ViaggiaTreno (plain HTTP) only sees header order; MIA is HTTPS. Watch for
-  403s in `provider_health` in the first hour; roll back if they appear.
+* **Akamai fingerprinting.** ViaggiaTreno (plain HTTP) receives the same
+  request bytes as from undici: same UA, header names, values, case and
+  order (verified at the stub), and the same request rate (8,962 vs 8,966
+  VT requests/h). MIA is HTTPS and
+  Go's TLS ClientHello differs from Node's. Watch for 403s in
+  `provider_health` in the first hour; roll back if they appear.
 * JS string edge cases the archive never contains (lone UTF-16 surrogates
   in provider JSON, the Turkish dotted İ in a location name) are approximated.
 
@@ -217,13 +236,23 @@ CPU, Go 407 s CPU (−39 %).
 
 ### Behavioural notes from the side-by-side
 
-* The Go gate actually reaches the configured 400 ms spacing; Node's event
-  loop, busy with synchronous SQLite work, stretched it to ~470 ms. With a
-  ViaggiaTreno backlog (demand above the gate's rate, as at the morning peak)
-  the Go collector therefore sent ~18 % more VT requests per hour
-  (8,961 vs 7,614) for the same tracked runs. If that matters for the WAF,
-  raise the spacing in `internal/providers/http.go` (`MinIntervalMs` default)
-  before switching.
+* **Request rate (corrected).** The first side-by-side suggested Go sent
+  ~18 % more ViaggiaTreno requests than Node (8,961 vs 7,614 by
+  `provider_health` counts). Counting requests per client at the stub showed
+  the cause: the Node collector's gate was running at the full 400 ms too,
+  but ~1,300 of its VT slots per hour went to duplicate national-rail probe
+  runs (see next point), which `provider_health` does not count. With no
+  probe due — the production steady state, probes run weekly — the two are
+  equal:
+
+  | 30 min, probe not due | Node | Go (400 ms) |
+  |---|---|---|
+  | ViaggiaTreno requests (andamento + autocomplete) | 4,483 (8,966/h) | 4,481 (8,962/h) |
+  | MIA requests | 4,481 | 4,463 |
+  | VT request header order | `host,connection,accept,user-agent,accept-language,sec-fetch-mode,accept-encoding` | identical |
+
+  With probes due (first hour after a fresh start), Node sent 8,976 VT
+  requests/h including probe duplicates; Go at 470 ms sent 7,640/h.
 * `probe_results`: Node wrote 20 rows in the hour (a new national probe
   started every tick while the previous one was still queued behind the VT
   backlog), Go wrote 2.

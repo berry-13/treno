@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -160,18 +159,13 @@ func gateOrder() []string {
 	return keys
 }
 
-// Client is shared: keep-alive like undici's global dispatcher.
+// Client is shared: undici-ordered headers, keep-alive like undici's global
+// dispatcher, redirect: 'follow' (20 max). Compression is decoded by us
+// (we send undici's accept-encoding).
 var Client = &http.Client{
-	Transport: &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     4 * time.Second, // undici keepAliveTimeout default
-		DisableCompression:  true,            // we send undici's accept-encoding and decode ourselves
-		ForceAttemptHTTP2:   false,           // undici fetch speaks HTTP/1.1
-	},
+	Transport: newUndiciTransport(),
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 20 { // redirect: 'follow' (undici limit 20)
+		if len(via) >= 20 {
 			return errors.New("redirect count exceeded")
 		}
 		return nil
@@ -243,7 +237,7 @@ func PoliteFetch(url string, o PoliteOptions) FetchResult {
 	}
 	minInterval := o.MinIntervalMs
 	if minInterval == 0 {
-		minInterval = 400
+		minInterval = SourceSpacing(o.Source)
 	}
 	attempt := 0
 	pre := o.Pre

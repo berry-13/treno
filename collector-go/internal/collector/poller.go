@@ -311,7 +311,7 @@ func (c *Collector) maintenance(now float64) {
 	}
 	if now-c.lastMetroPollAt > 6*3600_000 {
 		c.lastMetroPollAt = now
-		w := providers.Enqueue(providers.AtmSource, 400)
+		w := providers.Enqueue(providers.AtmSource, providers.SourceSpacing(providers.AtmSource))
 		c.spawn(func() {
 			err := core.Catch(func() {
 				var lines []providers.MetroLineStatus
@@ -348,7 +348,7 @@ func (c *Collector) maintenance(now float64) {
 		for _, stopID := range atmStops {
 			stopID := stopID
 			fetchedAt := core.NowF()
-			w := providers.Enqueue(providers.AtmSource, 400)
+			w := providers.Enqueue(providers.AtmSource, providers.SourceSpacing(providers.AtmSource))
 			c.spawn(func() { c.pollAtmStop(stopID, fetchedAt, w) })
 		}
 	}
@@ -428,7 +428,7 @@ func (c *Collector) pollRun(tr *trackedRun, now float64, wg *sync.WaitGroup) {
 		tr.nextMiaAt = now + math.Max(pollIntervalMs(tr, c.cfg, now), floor)
 		tr.miaPending = true
 		fetchedAt := core.NowF()
-		w := providers.Enqueue(providers.MiaSource, 400)
+		w := providers.Enqueue(providers.MiaSource, providers.SourceSpacing(providers.MiaSource))
 		wg.Add(1)
 		c.spawn(func() {
 			defer wg.Done()
@@ -448,11 +448,11 @@ func (c *Collector) pollRun(tr *trackedRun, now float64, wg *sync.WaitGroup) {
 				skip = true
 			} else {
 				tr.vtRefTriedAt = core.NowF()
-				w = providers.Enqueue(providers.VtSource, 400)
+				w = providers.Enqueue(providers.VtSource, providers.SourceSpacing(providers.VtSource))
 			}
 		} else {
 			fetchedAt = core.NowF()
-			w = providers.Enqueue(providers.VtSource, 400)
+			w = providers.Enqueue(providers.VtSource, providers.SourceSpacing(providers.VtSource))
 		}
 		if skip {
 			tr.vtPending = false
@@ -533,7 +533,7 @@ func (c *Collector) storeMia(tr *trackedRun, f *providers.MiaFetch, fetchedAt fl
 }
 
 func (c *Collector) vtAutocompleteLocked(num string) ([]providers.VtTrainRef, providers.FetchResult) {
-	w := providers.Enqueue(providers.VtSource, 400)
+	w := providers.Enqueue(providers.VtSource, providers.SourceSpacing(providers.VtSource))
 	var refs []providers.VtTrainRef
 	var res providers.FetchResult
 	c.blocking(func() { refs, res = providers.VtAutocompleteAfter(w, num, c.cfg.UserAgent) })
@@ -542,7 +542,7 @@ func (c *Collector) vtAutocompleteLocked(num string) ([]providers.VtTrainRef, pr
 
 func (c *Collector) fetchVtLocked(ref providers.VtTrainRef, w *providers.Waiter) (providers.VtFetch, error) {
 	if w == nil {
-		w = providers.Enqueue(providers.VtSource, 400)
+		w = providers.Enqueue(providers.VtSource, providers.SourceSpacing(providers.VtSource))
 	}
 	var f providers.VtFetch
 	var err error
@@ -578,7 +578,7 @@ func (c *Collector) pollVt(tr *trackedRun, w *providers.Waiter, fetchedAt float6
 			tr.vtRef = ref
 			core.Info("collector: vt ref resolved", core.F("train", tr.trainNumber), core.F("ref", ref.OriginCode), core.F("dep", core.ISO(ref.DepartureEpochMs)))
 			fetchedAt = core.NowF()
-			w = providers.Enqueue(providers.VtSource, 400)
+			w = providers.Enqueue(providers.VtSource, providers.SourceSpacing(providers.VtSource))
 		}
 		ref := *tr.vtRef
 		f, perr := c.fetchVtLocked(ref, w)

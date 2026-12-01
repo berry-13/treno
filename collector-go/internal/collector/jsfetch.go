@@ -18,7 +18,7 @@ type fetchResp struct {
 }
 
 // plainClient serves the ungated fetch() calls (weather, ARPA, ESPN, probes).
-var plainClient = &http.Client{Transport: &http.Transport{IdleConnTimeout: 4 * time.Second, DisableCompression: true}}
+var plainClient = &http.Client{Transport: providers.Client.Transport}
 
 // jsFetch is a bare fetch(url, {headers, signal: AbortSignal.timeout(ms)}).
 // Must be called with the event lock held; the network wait releases it.

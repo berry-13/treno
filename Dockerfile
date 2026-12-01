@@ -2,8 +2,43 @@
 #   collector: npx tsx packages/collector/src/index.ts
 #   api:       npx tsx packages/api/src/server.ts       (port 8787)
 #   trainer:   node bin/train-loop.mjs                  (nightly 03:30 Rome loop)
+#   collector (Go port, opt-in): treno-collector        (docs/go-collector.md)
 #
 # node:24 for built-in node:sqlite + zlib zstd; tsx runs TS directly, no build step.
+#
+# The default target is still the Node image (last stage) and the Node
+# collector stays its CMD. The Go collector is a static binary built in its
+# own stage; it is copied into the default image (/usr/local/bin) so a stack
+# can switch by changing only the collector's command, and it is also
+# published as the slim `collector-go` target:
+#   docker build --target collector-go -t treno-collector-go .
+
+# ---- Go collector: static binary (CGO SQLite), cross-compiled natively ----
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS collector-go-build
+ARG TARGETARCH
+RUN if [ "$TARGETARCH" = "arm64" ] && [ "$(dpkg --print-architecture)" != "arm64" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross && rm -rf /var/lib/apt/lists/*; \
+    fi
+WORKDIR /src
+COPY collector-go/go.mod collector-go/go.sum ./
+RUN go mod download
+COPY collector-go/cmd ./cmd
+COPY collector-go/internal ./internal
+RUN if [ "$TARGETARCH" = "arm64" ] && [ "$(dpkg --print-architecture)" != "arm64" ]; then export CC=aarch64-linux-gnu-gcc; fi; \
+    CGO_ENABLED=1 GOOS=linux GOARCH=$TARGETARCH go build -trimpath \
+      -tags 'netgo osusergo sqlite_omit_load_extension' \
+      -ldflags '-s -w -extldflags "-static"' \
+      -o /out/treno-collector ./cmd/treno-collector
+
+# ---- slim Go-collector image (no Node): same env vars, /data layout, user ----
+FROM gcr.io/distroless/static-debian12 AS collector-go
+COPY --from=collector-go-build /out/treno-collector /usr/local/bin/treno-collector
+ENV TRENO_DATA_DIR=/data
+WORKDIR /data
+VOLUME /data
+ENTRYPOINT ["/usr/local/bin/treno-collector"]
+
+# ---- default image (Node) ----
 FROM node:24-slim
 
 WORKDIR /app
@@ -21,6 +56,8 @@ RUN npm ci --no-audit --no-fund
 COPY packages ./packages
 COPY bin ./bin
 COPY apps/web ./apps/web
+# opt-in Go collector (not the default CMD): command ["treno-collector"]
+COPY --from=collector-go-build /out/treno-collector /usr/local/bin/treno-collector
 
 ENV TRENO_DATA_DIR=/data
 RUN mkdir -p /data

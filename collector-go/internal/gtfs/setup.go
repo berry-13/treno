@@ -117,12 +117,16 @@ func ZipTime(cfg core.Config) float64 {
 	return float64(st.ModTime().UnixMilli())
 }
 
+// ZipStale reports whether the cached feed is old enough that startup should
+// have replaced it.
+func ZipStale(cfg core.Config) bool { return core.NowF()-ZipTime(cfg) > staleMs }
+
 // EnsureScheduleLoaded is setup.ts ensureScheduleLoaded, except that a failed
 // download or load is only fatal when the DB holds no timetable yet.
 func EnsureScheduleLoaded(cfg core.Config, db *core.DB) error {
 	var zip []byte
 	var err error
-	cached := core.NowF()-ZipTime(cfg) <= staleMs
+	cached := !ZipStale(cfg)
 	if cached {
 		zip, err = os.ReadFile(zipPath(cfg))
 	} else {
@@ -136,6 +140,9 @@ func EnsureScheduleLoaded(cfg core.Config, db *core.DB) error {
 		err = InstallZip(cfg, db, zip)
 	}
 	if err != nil && db.Get("SELECT id FROM gtfs_feed_versions LIMIT 1") != nil {
+		if cached {
+			_ = os.Remove(zipPath(cfg)) // unusable: make the next attempt download
+		}
 		core.Warn("gtfs: load failed, keeping the current timetable", core.F("error", core.ErrStr(err)))
 		return nil
 	}

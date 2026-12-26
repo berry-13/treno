@@ -128,6 +128,7 @@ const noServiceMsg = "timetable has no train service for today"
 func TestGtfsRefreshSwapsTimetable(t *testing.T) {
 	f := newGtfsFixture(t)
 	id100, id200 := f.tracked["2026-12-12|100"].runID, f.tracked["2026-12-12|200"].runID
+	f.db.Run("INSERT INTO train_stop_events(run_id, stop_id, stop_sequence, sched_dep_epoch, actual_dep_epoch) VALUES(?,'S1',1,1,2)", id100)
 	// 100: new trip id and 5 min later; 200: gone; 300: new
 	next := feedZip(t, "Alpha Nuova",
 		testTrip{"100-new", "100", "11:35:00", "12:35:00", "20261212"},
@@ -145,6 +146,10 @@ func TestGtfsRefreshSwapsTimetable(t *testing.T) {
 	r := f.db.Get("SELECT gtfs_trip_id, sched_dep_sec, sched_arr_sec FROM train_runs WHERE id=?", id100)
 	if r.S("gtfs_trip_id").V != "100-new" || r.N("sched_dep_sec") != 11*3600+35*60 || r.N("sched_arr_sec") != 12*3600+35*60 {
 		t.Fatalf("run 100 not rebound: %+v", r)
+	}
+	ev := f.db.Get("SELECT sched_dep_epoch, actual_dep_epoch FROM train_stop_events WHERE run_id=?", id100)
+	if ev.N("sched_dep_epoch") != tr.schedDepEpoch.V || ev.N("actual_dep_epoch") != 2 {
+		t.Fatalf("stop schedule not moved to the new timetable: %+v", ev)
 	}
 	if f.tracked["2026-12-12|200"].runID != id200 {
 		t.Fatal("train 200 lost")
@@ -192,12 +197,20 @@ func TestFailedGtfsRefreshKeepsTimetable(t *testing.T) {
 				t.Fatal("no retry in an hour")
 			}
 			// a restart with the same bad download must not be fatal either
-			old := time.UnixMilli(core.Now()).Add(-48 * time.Hour)
+			// and, with a 13 h old cache, is retried in an hour, not in 11
+			old := time.UnixMilli(core.Now()).Add(-13 * time.Hour)
 			if err := os.Chtimes(zipPathOf(f), old, old); err != nil {
 				t.Fatal(err)
 			}
 			if err := gtfs.EnsureScheduleLoaded(f.cfg, f.db); err != nil {
 				t.Fatal(err)
+			}
+			f.nextGtfsRefreshAt = 0 // as in a new process
+			f.db.Lock()
+			f.refreshGtfs(core.NowF())
+			f.db.Unlock()
+			if f.nextGtfsRefreshAt != core.NowF()+gtfsRetryMs {
+				t.Fatal("startup failure not retried in an hour")
 			}
 		})
 	}

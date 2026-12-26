@@ -301,6 +301,9 @@ func (c *Collector) refreshGtfs(now float64) {
 	}
 	if c.nextGtfsRefreshAt == 0 {
 		c.nextGtfsRefreshAt = gtfs.ZipTime(c.cfg) + gtfsRefreshMs
+		if gtfs.ZipStale(c.cfg) { // the startup attempt failed
+			c.nextGtfsRefreshAt = now + gtfsRetryMs
+		}
 	}
 	if now < c.nextGtfsRefreshAt || c.gtfsBusy {
 		return

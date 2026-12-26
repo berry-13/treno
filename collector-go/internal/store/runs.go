@@ -92,9 +92,17 @@ func RebindRun(db *core.DB, a EnsureRunArgs, liveAfter float64) {
 		return
 	}
 	// OR IGNORE: the new key may already belong to a run a provider created
-	db.Run(`UPDATE OR IGNORE train_runs SET run_key=?, origin_stop_id=?, sched_dep_sec=?, sched_dep_epoch=?, sched_arr_epoch=?,
+	moved := db.Run(`UPDATE OR IGNORE train_runs SET run_key=?, origin_stop_id=?, sched_dep_sec=?, sched_dep_epoch=?, sched_arr_epoch=?,
      destination_stop_id=NULL, sched_arr_sec=NULL, gtfs_trip_id=NULL, route_id=NULL WHERE id=?`,
 		key, a.OriginStopID, a.SchedDepSec, epochOrNull(a.ServiceDate, a.SchedDepSec), epochOrNull(a.ServiceDate, a.SchedArrSec), old.N("id"))
+	if moved.Changes == 0 {
+		return
+	}
+	// polls never rewrite the scheduled times of a stored stop; actuals stay
+	for _, s := range db.Query("SELECT stop_id, arrival_sec, departure_sec FROM gtfs_stop_times WHERE trip_id=?", a.GtfsTripID) {
+		db.Run("UPDATE train_stop_events SET sched_arr_epoch=COALESCE(?,sched_arr_epoch), sched_dep_epoch=COALESCE(?,sched_dep_epoch) WHERE run_id=? AND stop_id=?",
+			epochOrNull(a.ServiceDate, s.F("arrival_sec")), epochOrNull(a.ServiceDate, s.F("departure_sec")), old.N("id"), s.S("stop_id"))
+	}
 }
 
 // MapSourceKey is runs.ts mapSourceKey.

@@ -68,11 +68,13 @@ func discoverRuns(db *core.DB, maxRuns, lookaheadMin, graceMin float64, nowMs fl
 			if _, ok := found[key]; ok {
 				continue
 			}
-			runID := store.EnsureRun(db, store.EnsureRunArgs{
+			args := store.EnsureRunArgs{
 				Operator: "TRENORD", ServiceDate: serviceDate, TrainNumber: number.V, OriginStopID: t.OriginStopID,
 				SchedDepSec: t.DepSec, DestinationStopID: t.DestinationStopID, SchedArrSec: t.ArrSec,
 				GtfsTripID: core.S(t.TripID), RouteID: t.RouteID, Source: "gtfs",
-			})
+			}
+			store.RebindRun(db, args, nowMs-graceMin*60_000)
+			runID := store.EnsureRun(db, args)
 			var arr core.NullF
 			if t.ArrSec.Valid {
 				arr = core.F64(core.RomeWallToEpoch(serviceDate, t.ArrSec.V))

@@ -129,8 +129,8 @@ func (s *fusedState) obj() core.Obj {
 	}
 }
 
-// stopName / locationKind read the static GTFS stop table; memoized per
-// process (the table only changes when the schedule reloads at startup).
+// stopName / locationKind read the static GTFS stop table; memoized
+// until refreshGtfs swaps the timetable.
 func (c *Collector) stopName(id core.NullS) core.NullS {
 	if !id.Valid || id.V == "" {
 		return core.NullS{}

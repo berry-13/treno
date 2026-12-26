@@ -79,6 +79,24 @@ func EnsureRun(db *core.DB, a EnsureRunArgs) float64 {
 	return id
 }
 
+// RebindRun moves a run still under way (arrival >= liveAfter) from a trip
+// that a timetable reload removed to its trip in the new timetable, so the
+// EnsureRun that follows finds it instead of creating a second run for the
+// same train. The cleared columns are filled (and mirrored) by EnsureRun.
+func RebindRun(db *core.DB, a EnsureRunArgs, liveAfter float64) {
+	key := RunKeyStr(a)
+	old := db.Get(`SELECT id FROM train_runs r WHERE service_date=? AND train_number=? AND operator=? AND sched_arr_epoch>=?
+     AND gtfs_trip_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM gtfs_trips t WHERE t.trip_id=r.gtfs_trip_id)
+     ORDER BY run_key=? DESC, last_activity_at DESC LIMIT 1`, a.ServiceDate, a.TrainNumber, a.Operator, liveAfter, key)
+	if old == nil {
+		return
+	}
+	// OR IGNORE: the new key may already belong to a run a provider created
+	db.Run(`UPDATE OR IGNORE train_runs SET run_key=?, origin_stop_id=?, sched_dep_sec=?, sched_dep_epoch=?, sched_arr_epoch=?,
+     destination_stop_id=NULL, sched_arr_sec=NULL, gtfs_trip_id=NULL, route_id=NULL WHERE id=?`,
+		key, a.OriginStopID, a.SchedDepSec, epochOrNull(a.ServiceDate, a.SchedDepSec), epochOrNull(a.ServiceDate, a.SchedArrSec), old.N("id"))
+}
+
 // MapSourceKey is runs.ts mapSourceKey.
 func MapSourceKey(db *core.DB, runID float64, source, sourceKey string) {
 	db.Run("INSERT OR IGNORE INTO train_run_sources(run_id, source, source_key, last_resolved_at) VALUES(?,?,?,?)", runID, source, sourceKey, core.NowF())

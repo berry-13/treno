@@ -21,7 +21,9 @@ and ~6 % CPU. The measured Go numbers are in [Results](#results).
 3. `ensureScheduleLoaded()`: uses `<data>/gtfs/trenord_gtfs.zip`, downloading
    `TRENO_GTFS_URL` if the file is missing or older than 12 h. Reloads the
    `gtfs_*` tables only when the zip's sha256 differs from the last
-   `gtfs_feed_versions` row. A failed download is fatal (exit 1).
+   `gtfs_feed_versions` row. A failed download or load is fatal (exit 1) only
+   when the DB has no timetable yet; otherwise it is logged and the current
+   one stays.
 4. `--once`: tick, wait 30 s, tick, exit. Otherwise tick every 5 s until
    SIGINT/SIGTERM or `--duration=SEC`. `--watch=N,M` force-tracks numbers.
 
@@ -37,6 +39,8 @@ and ~6 % CPU. The measured Go numbers are in [Results](#results).
 | ARPA rain gauges | 10 min, sensor list cached 24 h | memory only (feature) |
 | Calendar: holidays (computed), San Siro fixtures (ESPN), strikes (`<data>/calendar/strikes.json`) | 24 h | `calendar_events` |
 | Probes: national VT sample / RAPSODIA catalog | 7 d / 30 d (gate = `probe_results`) | `probe_results` (newest 20) |
+| Trenord GTFS refresh (Go only): download, swap in one transaction, re-run discovery. A failed, empty or today-less feed keeps the current timetable | 24 h after the last download; 1 h after a failure | `gtfs_*`, `train_runs` (live runs moved to their new trip) |
+| Warn when the timetable has no trains today (Go only) | 1 h | log only |
 | Prune device watches | 24 h | `device_watches` |
 | ATM static GTFS (only if `TRENO_ATM_STOPS` set) | 24 h | `atm_*` |
 | Metro status (ATM) | 6 h | `service_alerts` (disrupted lines only) |
@@ -140,7 +144,8 @@ equivalence tooling in `collector-go/equiv/`.
 | Discovery writes | autocommit per statement | one transaction per pass | Same rows, far fewer WAL commits. |
 | Probes | a new probe run can start every tick while one is still running | single-flight | The TS gate is the `probe_results` row written at the end of a run, so a slow national probe started duplicate runs (extra VT requests). |
 | Shutdown | `process.exit` drops up to 30 s of queued ClickHouse rows | flushes the queue before exit | Only loses less. |
-| `gtfs_stops` lookups | one query per stop per fusion | memoized per process | The table only changes at startup. |
+| `gtfs_stops` lookups | one query per stop per fusion | memoized until the timetable is swapped | The table only changes on a GTFS reload. |
+| Trenord GTFS reload | only at startup | daily, while running | The feed expires; Node needs a restart to pick up the next one. |
 | TLS / HTTP stack | undici | Go: own HTTP/1.1 writer on `net`/`crypto/tls` | Same header set, values, lowercase names **and undici's order** (checked by a raw-socket test and at the replay stub). The TLS fingerprint differs (MIA only). See *Risks*. |
 | Gate spacing | 400 ms (hard-coded) | 400 ms by default, configurable per source | Same request rate as Node by default (measured within 0.1 %); see *HTTP politeness*. |
 

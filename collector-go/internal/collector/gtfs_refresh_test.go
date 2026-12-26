@@ -12,6 +12,7 @@ import (
 
 	"github.com/berry-13/treno/collector-go/internal/core"
 	"github.com/berry-13/treno/collector-go/internal/gtfs"
+	"github.com/berry-13/treno/collector-go/internal/providers"
 )
 
 type testTrip struct{ id, number, dep, arr, date string }
@@ -162,6 +163,25 @@ func TestGtfsRefreshSwapsTimetable(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(zipPathOf(f)); !bytes.Equal(b, next) {
 		t.Fatal("new feed not cached")
+	}
+}
+
+func TestProviderOnOldTimesKeepsTheMovedRun(t *testing.T) {
+	f := newGtfsFixture(t)
+	id := f.tracked["2026-12-12|100"].runID.V
+	f.serve = ok(feedZip(t, "Alpha", testTrip{"100-new", "100", "11:55:00", "12:55:00", "20261212"}))
+	f.refresh()
+	f.db.Lock()
+	defer f.db.Unlock()
+	for _, dep := range []float64{11*3600 + 30*60, 11*3600 + 55*60} { // old, then new departure
+		s := &providers.Snapshot{Source: "mia", ServiceDate: "2026-12-12", TrainNumber: "100", OriginStopID: core.S("S1"), SchedDepSec: core.F64(dep)}
+		if got := f.resolveRunForSnapshot(s); got != id {
+			t.Fatalf("departure %v resolved to run %v, want %v", dep, got, id)
+		}
+	}
+	f.refreshDiscovery()
+	if f.runs() != 2 || f.tracked["2026-12-12|100"].runID.V != id {
+		t.Fatalf("duplicate run: %v runs", f.runs())
 	}
 }
 

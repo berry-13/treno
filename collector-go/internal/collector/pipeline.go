@@ -169,10 +169,16 @@ func nameKey(n core.NullS) core.NullS {
 	return core.S(nonAlnum.ReplaceAllString(strings.ToLower(n.V), ""))
 }
 
-// resolveRunForSnapshot is pipeline.ts resolveRunForSnapshot.
-func resolveRunForSnapshot(db *core.DB, s *providers.Snapshot) float64 {
+// resolveRunForSnapshot is pipeline.ts resolveRunForSnapshot, plus: a provider
+// still on the departure from before a timetable reload means the moved run.
+func (c *Collector) resolveRunForSnapshot(s *providers.Snapshot) float64 {
+	db := c.db
 	if id := store.ResolveRun(db, s.ServiceDate, s.TrainNumber, s.OriginStopID, s.SchedDepSec); id.Valid {
 		return id.V
+	}
+	if tr := c.tracked[c.key(s.ServiceDate, s.TrainNumber)]; tr != nil && tr.runID.Valid && tr.oldDepSec.Valid &&
+		s.SchedDepSec.Valid && math.Abs(tr.oldDepSec.V-s.SchedDepSec.V) <= 600 {
+		return tr.runID.V
 	}
 	return store.EnsureRun(db, store.EnsureRunArgs{
 		Operator: s.Operator.Or("TRENORD"), ServiceDate: s.ServiceDate, TrainNumber: s.TrainNumber,
@@ -185,7 +191,7 @@ func resolveRunForSnapshot(db *core.DB, s *providers.Snapshot) float64 {
 // the poll transaction).
 func (c *Collector) ingestSnapshot(s *providers.Snapshot, fetchedAt float64, snap store.SnapshotInfo) (float64, string, string) {
 	db := c.db
-	runID := resolveRunForSnapshot(db, s)
+	runID := c.resolveRunForSnapshot(s)
 	store.MapSourceKey(db, runID, s.Source, s.SourceKey)
 	if snap.Changed {
 		flags := store.IngestRowFlags(db, runID, fetchedAt, s.Source, s.ObservedAt, s.DelaySeconds)

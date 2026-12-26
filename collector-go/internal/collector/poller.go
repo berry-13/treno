@@ -27,6 +27,7 @@ type trackedRun struct {
 	runID                        core.NullF
 	trainNumber, serviceDate     string
 	schedDepEpoch, schedArrEpoch core.NullF
+	oldDepSec                    core.NullF // departure before a timetable reload moved the run
 	watch                        bool
 	vtRef                        *providers.VtTrainRef
 	vtRefTriedAt                 float64
@@ -268,7 +269,11 @@ func (c *Collector) refreshDiscovery() {
 	var found []discoveredRun
 	// one transaction for the whole pass (TS: two autocommits per run)
 	c.db.Tx(func() {
-		found = discoverRuns(c.db, c.cfg.MaxTrackedRuns, 90, c.cfg.RunCooldownMinutes, core.NowF())
+		found = discoverRuns(c.db, c.cfg.MaxTrackedRuns, 90, c.cfg.RunCooldownMinutes, core.NowF(), func(k string, oldDepSec float64) {
+			if tr := c.tracked[k]; tr != nil {
+				tr.oldDepSec = core.F64(oldDepSec)
+			}
+		})
 	})
 	for _, d := range found {
 		k := c.key(d.serviceDate, d.trainNumber)

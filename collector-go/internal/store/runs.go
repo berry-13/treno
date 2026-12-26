@@ -83,26 +83,28 @@ func EnsureRun(db *core.DB, a EnsureRunArgs) float64 {
 // that a timetable reload removed to its trip in the new timetable, so the
 // EnsureRun that follows finds it instead of creating a second run for the
 // same train. The cleared columns are filled (and mirrored) by EnsureRun.
-func RebindRun(db *core.DB, a EnsureRunArgs, liveAfter float64) {
+// It returns the departure the moved run had before (null if none moved).
+func RebindRun(db *core.DB, a EnsureRunArgs, liveAfter float64) core.NullF {
 	key := RunKeyStr(a)
-	old := db.Get(`SELECT id FROM train_runs r WHERE service_date=? AND train_number=? AND operator=? AND sched_arr_epoch>=?
+	old := db.Get(`SELECT id, sched_dep_sec FROM train_runs r WHERE service_date=? AND train_number=? AND operator=? AND sched_arr_epoch>=?
      AND gtfs_trip_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM gtfs_trips t WHERE t.trip_id=r.gtfs_trip_id)
      ORDER BY run_key=? DESC, last_activity_at DESC LIMIT 1`, a.ServiceDate, a.TrainNumber, a.Operator, liveAfter, key)
 	if old == nil {
-		return
+		return core.NullF{}
 	}
 	// OR IGNORE: the new key may already belong to a run a provider created
 	moved := db.Run(`UPDATE OR IGNORE train_runs SET run_key=?, origin_stop_id=?, sched_dep_sec=?, sched_dep_epoch=?, sched_arr_epoch=?,
      destination_stop_id=NULL, sched_arr_sec=NULL, gtfs_trip_id=NULL, route_id=NULL WHERE id=?`,
 		key, a.OriginStopID, a.SchedDepSec, epochOrNull(a.ServiceDate, a.SchedDepSec), epochOrNull(a.ServiceDate, a.SchedArrSec), old.N("id"))
 	if moved.Changes == 0 {
-		return
+		return core.NullF{}
 	}
 	// polls never rewrite the scheduled times of a stored stop; actuals stay
 	for _, s := range db.Query("SELECT stop_id, arrival_sec, departure_sec FROM gtfs_stop_times WHERE trip_id=?", a.GtfsTripID) {
 		db.Run("UPDATE train_stop_events SET sched_arr_epoch=COALESCE(?,sched_arr_epoch), sched_dep_epoch=COALESCE(?,sched_dep_epoch) WHERE run_id=? AND stop_id=?",
 			epochOrNull(a.ServiceDate, s.F("arrival_sec")), epochOrNull(a.ServiceDate, s.F("departure_sec")), old.N("id"), s.S("stop_id"))
 	}
+	return old.F("sched_dep_sec")
 }
 
 // MapSourceKey is runs.ts mapSourceKey.

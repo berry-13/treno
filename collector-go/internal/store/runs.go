@@ -80,14 +80,17 @@ func EnsureRun(db *core.DB, a EnsureRunArgs) float64 {
 }
 
 // RebindRun moves a run still under way (arrival >= liveAfter) from a trip
-// that a timetable reload removed to its trip in the new timetable, so the
+// that a timetable reload removed, retimed or took off that date to its trip in the new timetable, so the
 // EnsureRun that follows finds it instead of creating a second run for the
 // same train. The cleared columns are filled (and mirrored) by EnsureRun.
 // It returns the departure the moved run had before (null if none moved).
 func RebindRun(db *core.DB, a EnsureRunArgs, liveAfter float64) core.NullF {
 	key := RunKeyStr(a)
 	old := db.Get(`SELECT id, sched_dep_sec FROM train_runs r WHERE service_date=? AND train_number=? AND operator=? AND sched_arr_epoch>=?
-     AND gtfs_trip_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM gtfs_trips t WHERE t.trip_id=r.gtfs_trip_id)
+     AND gtfs_trip_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM gtfs_trip_summaries s JOIN gtfs_trips t ON t.trip_id=s.trip_id
+       JOIN gtfs_calendar_dates cd ON cd.service_id=t.service_id AND cd.date=replace(r.service_date,'-','') AND cd.exception_type=1
+       WHERE s.trip_id=r.gtfs_trip_id AND s.dep_sec IS r.sched_dep_sec AND s.origin_stop_id IS r.origin_stop_id)
      ORDER BY run_key=? DESC, last_activity_at DESC LIMIT 1`, a.ServiceDate, a.TrainNumber, a.Operator, liveAfter, key)
 	if old == nil {
 		return core.NullF{}

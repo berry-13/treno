@@ -13,6 +13,7 @@ import (
 	"github.com/berry-13/treno/collector-go/internal/core"
 	"github.com/berry-13/treno/collector-go/internal/gtfs"
 	"github.com/berry-13/treno/collector-go/internal/providers"
+	"github.com/berry-13/treno/collector-go/internal/store"
 )
 
 type testTrip struct{ id, number, dep, arr, date string }
@@ -163,6 +164,38 @@ func TestGtfsRefreshSwapsTimetable(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(zipPathOf(f)); !bytes.Equal(b, next) {
 		t.Fatal("new feed not cached")
+	}
+}
+
+func TestRefreshMovesRunsWhoseTripIDStays(t *testing.T) {
+	retimed := testTrip{"100-old", "100", "11:35:00", "12:35:00", "20261212"}
+	replaced := testTrip{"100-new", "100", "11:35:00", "12:35:00", "20261212"}
+	otherDay := testTrip{"100-old", "100", "11:30:00", "12:30:00", "20261213"}
+	for name, trips := range map[string][]testTrip{"retimed": {retimed}, "kept on another date": {otherDay, replaced}} {
+		t.Run(name, func(t *testing.T) {
+			f := newGtfsFixture(t)
+			id := f.tracked["2026-12-12|100"].runID
+			f.serve = ok(feedZip(t, "Alpha", trips...))
+			f.refresh()
+			r := f.db.Get("SELECT sched_dep_sec FROM train_runs WHERE id=?", id)
+			if f.runs() != 2 || f.tracked["2026-12-12|100"].runID != id || r.N("sched_dep_sec") != 11*3600+35*60 {
+				t.Fatalf("run not moved: %v runs, %+v", f.runs(), r)
+			}
+		})
+	}
+}
+
+// two trains sharing a number on one day are not merged
+func TestDiscoveryKeepsSameNumberTrainsApart(t *testing.T) {
+	f := newGtfsFixture(t)
+	f.db.Lock()
+	defer f.db.Unlock()
+	f.db.Run("INSERT INTO gtfs_trips VALUES('100-b','R1','100-b','X2 - 100')")
+	f.db.Run("INSERT INTO gtfs_calendar_dates VALUES('100-b','20261212',1)")
+	a := store.EnsureRunArgs{Operator: "TRENORD", ServiceDate: "2026-12-12", TrainNumber: "100", OriginStopID: core.S("S2"),
+		SchedDepSec: core.F64(12 * 3600), SchedArrSec: core.F64(13 * 3600), GtfsTripID: core.S("100-b")}
+	if dep := store.RebindRun(f.db, a, 0); dep.Valid {
+		t.Fatal("a train still in the timetable was moved")
 	}
 }
 

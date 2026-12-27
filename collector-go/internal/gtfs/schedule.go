@@ -60,3 +60,15 @@ func ActiveTripsOnDate(db *core.DB, ymd string) []ActiveTrip {
 	}
 	return out
 }
+
+// a trip discovery can track: a train with a departure time, on a served date
+const serviceSQL = `SELECT 1 FROM gtfs_calendar_dates cd
+     JOIN gtfs_trips t ON t.service_id = cd.service_id
+     JOIN gtfs_trip_summaries s ON s.trip_id = t.trip_id
+     JOIN gtfs_routes r ON r.route_id = s.route_id
+     WHERE cd.exception_type = 1 AND s.dep_sec IS NOT NULL AND COALESCE(r.route_type, 2) = 2`
+
+// HasService reports whether the timetable has any train on ymd.
+func HasService(db *core.DB, ymd string) bool {
+	return db.Get(serviceSQL+" AND cd.date = ? LIMIT 1", ymdToGtfsDate(ymd)) != nil
+}

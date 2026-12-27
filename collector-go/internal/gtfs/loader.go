@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -112,7 +113,9 @@ func strOrEmpty(r []string, i int) string {
 	return v
 }
 
-// LoadGtfsZip is loader.ts loadGtfsZip. Caller holds the DB lock.
+// LoadGtfsZip is loader.ts loadGtfsZip, in one transaction. Unlike the TS it
+// rejects (and rolls back) a feed without trains, or one that would drop
+// today's service while the current timetable has it. Caller holds the DB lock.
 func LoadGtfsZip(db *core.DB, zipBytes []byte) error {
 	sum := sha256.Sum256(zipBytes)
 	sha := hex.EncodeToString(sum[:])
@@ -136,6 +139,8 @@ func LoadGtfsZip(db *core.DB, zipBytes []byte) error {
 		}
 		return strFromU8(b), nil
 	}
+	today := core.RomeYmd(core.Now())
+	hadToday := HasService(db, today)
 	counts := core.Obj{}
 	validities := map[string][2]core.NullS{}
 	var feedStart, feedEnd core.NullS
@@ -228,12 +233,18 @@ func LoadGtfsZip(db *core.DB, zipBytes []byte) error {
 			counts = append(counts, core.KV{K: "calendar_dates", V: float64(len(t.Rows))})
 		}
 		buildTripSummaries(db, validities)
+		if db.Get(serviceSQL+" LIMIT 1") == nil {
+			panic(errors.New("gtfs feed has no train service"))
+		}
+		if hadToday && !HasService(db, today) {
+			panic(fmt.Errorf("gtfs feed has no train service for today (%s), the current timetable does", today))
+		}
+		db.Run("INSERT INTO gtfs_feed_versions(sha256, loaded_at, counts_json, feed_start, feed_end) VALUES(?,?,?,?,?)", sha, core.NowF(), core.Stringify(counts), feedStart, feedEnd)
 		db.Commit()
 	})
 	if err != nil {
 		return err
 	}
-	db.Run("INSERT INTO gtfs_feed_versions(sha256, loaded_at, counts_json, feed_start, feed_end) VALUES(?,?,?,?,?)", sha, core.NowF(), core.Stringify(counts), feedStart, feedEnd)
 	fields := []core.KV{core.F("sha256", sha[:12])}
 	fields = append(fields, counts...)
 	fields = append(fields, core.F("feedStart", feedStart), core.F("feedEnd", feedEnd))

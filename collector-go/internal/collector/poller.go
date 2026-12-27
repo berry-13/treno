@@ -27,6 +27,7 @@ type trackedRun struct {
 	runID                        core.NullF
 	trainNumber, serviceDate     string
 	schedDepEpoch, schedArrEpoch core.NullF
+	oldDepSec                    core.NullF // departure before a timetable reload moved the run
 	watch                        bool
 	vtRef                        *providers.VtTrainRef
 	vtRefTriedAt                 float64
@@ -37,8 +38,10 @@ type trackedRun struct {
 }
 
 const (
-	tickMs      = 5000
-	discoveryMs = 60_000
+	tickMs        = 5000
+	discoveryMs   = 60_000
+	gtfsRefreshMs = 24 * 3600_000
+	gtfsRetryMs   = 3600_000
 )
 
 // Collector is poller.ts Collector.
@@ -73,6 +76,9 @@ type Collector struct {
 	stopKnown     map[string]bool
 	probesRunning bool
 	atmGtfsBusy   bool
+	gtfsBusy      bool
+
+	nextGtfsRefreshAt, nextServiceCheckAt float64
 }
 
 // New is the Collector constructor.
@@ -263,7 +269,11 @@ func (c *Collector) refreshDiscovery() {
 	var found []discoveredRun
 	// one transaction for the whole pass (TS: two autocommits per run)
 	c.db.Tx(func() {
-		found = discoverRuns(c.db, c.cfg.MaxTrackedRuns, 90, c.cfg.RunCooldownMinutes, core.NowF())
+		found = discoverRuns(c.db, c.cfg.MaxTrackedRuns, 90, c.cfg.RunCooldownMinutes, core.NowF(), func(k string, oldDepSec float64) {
+			if tr := c.tracked[k]; tr != nil {
+				tr.oldDepSec = core.F64(oldDepSec)
+			}
+		})
 	})
 	for _, d := range found {
 		k := c.key(d.serviceDate, d.trainNumber)
@@ -285,11 +295,56 @@ func (c *Collector) refreshDiscovery() {
 	}
 }
 
+// refreshGtfs reloads the timetable a day after the last download (an hour
+// after a failed attempt) and warns while it has no trains for today.
+func (c *Collector) refreshGtfs(now float64) {
+	if now >= c.nextServiceCheckAt {
+		c.nextServiceCheckAt = now + gtfsRetryMs
+		if today := core.RomeYmd(int64(now)); !gtfs.HasService(c.db, today) {
+			core.Warn("gtfs: timetable has no train service for today", core.F("date", today))
+		}
+	}
+	if c.nextGtfsRefreshAt == 0 {
+		c.nextGtfsRefreshAt = gtfs.ZipTime(c.cfg) + gtfsRefreshMs
+		if gtfs.ZipStale(c.cfg) { // the startup attempt failed
+			c.nextGtfsRefreshAt = now + gtfsRetryMs
+		}
+	}
+	if now < c.nextGtfsRefreshAt || c.gtfsBusy {
+		return
+	}
+	c.gtfsBusy = true
+	c.nextGtfsRefreshAt = now + gtfsRetryMs
+	c.spawn(func() {
+		defer func() { c.gtfsBusy = false }()
+		var zip []byte
+		var err error
+		c.blocking(func() { zip, err = gtfs.DownloadZip(c.cfg) })
+		if c.stopped {
+			return
+		}
+		if err == nil {
+			err = gtfs.InstallZip(c.cfg, c.db, zip)
+		}
+		if err != nil {
+			core.Warn("gtfs: refresh failed, keeping the current timetable", core.F("error", core.ErrStr(err)))
+			return
+		}
+		c.nextGtfsRefreshAt = core.NowF() + gtfsRefreshMs
+		c.nextServiceCheckAt = 0
+		clear(c.stopNames)
+		clear(c.stopKnown)
+		// still under the lock: rebind live runs before any poll result lands
+		c.refreshDiscovery()
+	})
+}
+
 // maintenance is poller.ts maintenance.
 func (c *Collector) maintenance(now float64) {
 	c.refreshWeather()
 	c.refreshGauges()
 	c.refreshCalendar()
+	c.refreshGtfs(now)
 	if err := core.Catch(c.runDueProbes); err != nil {
 		core.Warn("collector: probes failed", core.F("error", core.ErrStr(err)))
 	}

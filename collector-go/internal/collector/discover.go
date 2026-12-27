@@ -42,7 +42,8 @@ func bareTrainNumber(s core.NullS) core.NullS {
 
 // discoverRuns is discover.ts discoverRuns. Unlike the TS (one autocommit
 // per ensureRun statement), the caller wraps it in one transaction.
-func discoverRuns(db *core.DB, maxRuns, lookaheadMin, graceMin float64, nowMs float64) []discoveredRun {
+// onMove is told about runs moved to a new timetable.
+func discoverRuns(db *core.DB, maxRuns, lookaheadMin, graceMin float64, nowMs float64, onMove func(key string, oldDepSec float64)) []discoveredRun {
 	today := core.RomeYmd(int64(nowMs))
 	order := []string{}
 	found := map[string]discoveredRun{}
@@ -68,11 +69,15 @@ func discoverRuns(db *core.DB, maxRuns, lookaheadMin, graceMin float64, nowMs fl
 			if _, ok := found[key]; ok {
 				continue
 			}
-			runID := store.EnsureRun(db, store.EnsureRunArgs{
+			args := store.EnsureRunArgs{
 				Operator: "TRENORD", ServiceDate: serviceDate, TrainNumber: number.V, OriginStopID: t.OriginStopID,
 				SchedDepSec: t.DepSec, DestinationStopID: t.DestinationStopID, SchedArrSec: t.ArrSec,
 				GtfsTripID: core.S(t.TripID), RouteID: t.RouteID, Source: "gtfs",
-			})
+			}
+			if dep := store.RebindRun(db, args, nowMs-graceMin*60_000); dep.Valid {
+				onMove(key, dep.V)
+			}
+			runID := store.EnsureRun(db, args)
 			var arr core.NullF
 			if t.ArrSec.Valid {
 				arr = core.F64(core.RomeWallToEpoch(serviceDate, t.ArrSec.V))

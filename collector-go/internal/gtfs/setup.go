@@ -1,6 +1,7 @@
 package gtfs
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -41,7 +42,10 @@ func OpenTrenoDb(cfg core.Config) (*core.DB, error) {
 // HTTPGet is overridable by the replay harness (all outbound HTTP goes
 // through providers' client; the GTFS download uses this hook).
 var HTTPGet = func(url, ua, accept string) (int, []byte, error) {
-	req, err := http.NewRequest("GET", core.RewriteURL(url), nil)
+	// bounds the body too: a stalled download must not block later refreshes
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", core.RewriteURL(url), nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -61,43 +65,86 @@ var HTTPGet = func(url, ua, accept string) (int, []byte, error) {
 	return res.StatusCode, b, err
 }
 
-// EnsureZip is setup.ts ensureZip.
-func EnsureZip(cfg core.Config, fresh bool) ([]byte, error) {
-	dir := filepath.Join(cfg.DataDir, "gtfs")
-	_ = os.MkdirAll(dir, 0o755)
-	path := filepath.Join(dir, "trenord_gtfs.zip")
-	need := fresh
-	if st, err := os.Stat(path); err != nil {
-		need = true
-	} else if core.Now()-st.ModTime().UnixMilli() > staleMs {
-		need = true
+func zipPath(cfg core.Config) string { return filepath.Join(cfg.DataDir, "gtfs", "trenord_gtfs.zip") }
+
+// DownloadZip fetches the feed. The cached file is only replaced by
+// InstallZip, once the feed has proven loadable.
+func DownloadZip(cfg core.Config) ([]byte, error) {
+	core.Info("gtfs: downloading feed", core.F("url", cfg.GtfsURL))
+	status, b, err := HTTPGet(cfg.GtfsURL, cfg.UserAgent, "application/zip, */*")
+	if err != nil {
+		return nil, err
 	}
-	if need {
-		core.Info("gtfs: downloading feed", core.F("url", cfg.GtfsURL))
-		status, b, err := HTTPGet(cfg.GtfsURL, cfg.UserAgent, "application/zip, */*")
-		if err != nil {
-			return nil, err
-		}
-		if status < 200 || status > 299 {
-			return nil, fmt.Errorf("gtfs download failed: HTTP %d", status)
-		}
-		if err := os.WriteFile(path, b, 0o644); err != nil {
-			return nil, err
-		}
-		return b, nil
+	if status < 200 || status > 299 {
+		return nil, fmt.Errorf("gtfs download failed: HTTP %d", status)
 	}
-	return os.ReadFile(path)
+	return b, nil
 }
 
-// EnsureScheduleLoaded is setup.ts ensureScheduleLoaded.
-func EnsureScheduleLoaded(cfg core.Config, db *core.DB) error {
-	zip, err := EnsureZip(cfg, false)
-	if err != nil {
+// InstallZip loads a downloaded feed and then caches it on disk. On error the
+// previous timetable and cached file are untouched. Caller holds the DB lock.
+func InstallZip(cfg core.Config, db *core.DB, zip []byte) error {
+	if err := loadZip(db, zip); err != nil {
 		return err
+	}
+	path := zipPath(cfg)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	err := os.WriteFile(path+".tmp", zip, 0o644)
+	if err == nil {
+		err = os.Rename(path+".tmp", path)
+	}
+	if err != nil {
+		core.Warn("gtfs: could not cache the feed", core.F("error", core.ErrStr(err)))
+	}
+	return nil
+}
+
+// loadZip is LoadGtfsZip with SQLite panics turned into errors.
+func loadZip(db *core.DB, zip []byte) error {
+	return core.Catch(func() {
+		if err := LoadGtfsZip(db, zip); err != nil {
+			panic(err)
+		}
+	})
+}
+
+// ZipTime is when the cached feed was downloaded (epoch ms, 0 if missing).
+func ZipTime(cfg core.Config) float64 {
+	st, err := os.Stat(zipPath(cfg))
+	if err != nil {
+		return 0
+	}
+	return float64(st.ModTime().UnixMilli())
+}
+
+// ZipStale reports whether the cached feed is old enough that startup should
+// have replaced it.
+func ZipStale(cfg core.Config) bool { return core.NowF()-ZipTime(cfg) > staleMs }
+
+// EnsureScheduleLoaded is setup.ts ensureScheduleLoaded, except that a failed
+// download or load is only fatal when the DB holds no timetable yet.
+func EnsureScheduleLoaded(cfg core.Config, db *core.DB) error {
+	var zip []byte
+	var err error
+	cached := !ZipStale(cfg)
+	if cached {
+		zip, err = os.ReadFile(zipPath(cfg))
+	} else {
+		zip, err = DownloadZip(cfg)
 	}
 	db.Lock()
 	defer db.Unlock()
-	return LoadGtfsZip(db, zip)
+	if err == nil && cached {
+		err = loadZip(db, zip)
+	} else if err == nil {
+		err = InstallZip(cfg, db, zip)
+	}
+	if err != nil && db.Get("SELECT id FROM gtfs_feed_versions LIMIT 1") != nil {
+		if cached {
+			_ = os.Remove(zipPath(cfg)) // unusable: make the next attempt download
+		}
+		core.Warn("gtfs: load failed, keeping the current timetable", core.F("error", core.ErrStr(err)))
+		return nil
+	}
+	return err
 }
-
-var _ = time.Second
